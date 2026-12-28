@@ -1,0 +1,193 @@
+package com.example.data
+
+import android.content.Context
+import android.content.SharedPreferences
+import com.example.BuildConfig
+import java.util.UUID
+import org.json.JSONObject
+
+/**
+ * Private app-scoped SharedPreferences wrapper for connection settings,
+ * Telegram configuration (seeded from BuildConfig / .env without hardcoding secrets),
+ * language preference (UK / RU), auto-sync interval, theme, and role permissions.
+ */
+class WorkshopPreferences(context: Context) {
+  private val prefs: SharedPreferences =
+    context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+  fun loadConfig(): WorkshopConfig {
+    val existingDeviceId = prefs.getString(KEY_DEVICE_ID, null)
+    val deviceId =
+      if (existingDeviceId.isNullOrBlank()) {
+        "and-${UUID.randomUUID().toString().take(8)}".also {
+          prefs.edit().putString(KEY_DEVICE_ID, it).apply()
+        }
+      } else {
+        existingDeviceId
+      }
+
+    val langCode = prefs.getString(KEY_LANGUAGE, AppLanguage.UK.code) ?: AppLanguage.UK.code
+    val lang = if (langCode == AppLanguage.RU.code) AppLanguage.RU else AppLanguage.UK
+
+    // Read BuildConfig defaults injected by Secrets Gradle Plugin (no hardcoded bot token in Kotlin!)
+    val rawBuildToken = runCatching { BuildConfig.TELEGRAM_BOT_TOKEN }.getOrDefault("")
+    val defaultTgToken =
+      if (rawBuildToken.isBlank() || rawBuildToken == "YOUR_TELEGRAM_BOT_TOKEN") "" else rawBuildToken
+    val defaultTgAdmin = runCatching { BuildConfig.TELEGRAM_ADMIN_ID }.getOrDefault("294782364")
+    val defaultTgChat = runCatching { BuildConfig.TELEGRAM_CHAT_ID }.getOrDefault("-1001204264982")
+
+    val rawLocalKey = prefs.getString(KEY_LOCAL_SERVER_KEY, null)
+    val localServerKey =
+      if (rawLocalKey.isNullOrBlank()) {
+        com.example.security.PinSecurity.generateAccessKeyToken().take(24).also {
+          prefs.edit().putString(KEY_LOCAL_SERVER_KEY, it).apply()
+        }
+      } else {
+        rawLocalKey
+      }
+
+    return WorkshopConfig(
+      workshopName = prefs.getString(KEY_WORKSHOP_NAME, "Цех ЧПУ №1") ?: "Цех ЧПУ №1",
+      language = lang,
+      deviceId = deviceId,
+      serverUrl = prefs.getString(KEY_SERVER_URL, "") ?: "",
+      serverKey = prefs.getString(KEY_SERVER_KEY, "") ?: "",
+      autoSyncIntervalSec = prefs.getInt(KEY_AUTO_SYNC_SEC, 0),
+      backgroundMonitorEnabled = prefs.getBoolean(KEY_BG_MONITOR, false),
+      telegramBotToken = prefs.getString(KEY_TG_TOKEN, null)?.ifBlank { defaultTgToken } ?: defaultTgToken,
+      telegramChatId = prefs.getString(KEY_TG_CHAT_ID, null)?.ifBlank { defaultTgChat } ?: defaultTgChat,
+      telegramAdminId = prefs.getString(KEY_TG_ADMIN_ID, null)?.ifBlank { defaultTgAdmin } ?: defaultTgAdmin,
+      tgNotifySos = prefs.getBoolean(KEY_TG_SOS, true),
+      tgNotifyPause = prefs.getBoolean(KEY_TG_PAUSE, true),
+      tgNotifyLowBar = prefs.getBoolean(KEY_TG_LOW_BAR, true),
+      tgNotifyShiftReport = prefs.getBoolean(KEY_TG_SHIFT, true),
+      googleSheetsWebhookUrl = prefs.getString(KEY_GS_URL, "") ?: "",
+      darkTheme = prefs.getBoolean(KEY_DARK_THEME, true),
+      lastSyncAt = prefs.getLong(KEY_LAST_SYNC, 0L),
+      nightShiftBonusPct = prefs.getInt(KEY_NIGHT_BONUS, 20),
+      overtimeMultiplier = prefs.getFloat(KEY_OT_MULT, 1.5f).toDouble(),
+      localServerEnabled = prefs.getBoolean(KEY_LOCAL_SERVER_ENABLED, true),
+      localServerPort = prefs.getInt(KEY_LOCAL_SERVER_PORT, 8080).coerceIn(1024, 65535),
+      localServerKey = localServerKey,
+      tgBotPollingEnabled = prefs.getBoolean(KEY_TG_BOT_POLLING, true),
+    )
+  }
+
+  fun saveConfig(config: WorkshopConfig) {
+    prefs
+      .edit()
+      .putString(KEY_WORKSHOP_NAME, config.workshopName.trim())
+      .putString(KEY_LANGUAGE, config.language.code)
+      .putString(KEY_SERVER_URL, config.serverUrl.trim().trimEnd('/'))
+      .putString(KEY_SERVER_KEY, config.serverKey.trim())
+      .putInt(KEY_AUTO_SYNC_SEC, config.autoSyncIntervalSec.coerceAtLeast(0))
+      .putBoolean(KEY_BG_MONITOR, config.backgroundMonitorEnabled)
+      .putString(KEY_TG_TOKEN, config.telegramBotToken.trim())
+      .putString(KEY_TG_CHAT_ID, config.telegramChatId.trim())
+      .putString(KEY_TG_ADMIN_ID, config.telegramAdminId.trim())
+      .putBoolean(KEY_TG_SOS, config.tgNotifySos)
+      .putBoolean(KEY_TG_PAUSE, config.tgNotifyPause)
+      .putBoolean(KEY_TG_LOW_BAR, config.tgNotifyLowBar)
+      .putBoolean(KEY_TG_SHIFT, config.tgNotifyShiftReport)
+      .putString(KEY_GS_URL, config.googleSheetsWebhookUrl.trim())
+      .putBoolean(KEY_DARK_THEME, config.darkTheme)
+      .putLong(KEY_LAST_SYNC, config.lastSyncAt)
+      .putInt(KEY_NIGHT_BONUS, config.nightShiftBonusPct.coerceIn(0, 100))
+      .putFloat(KEY_OT_MULT, config.overtimeMultiplier.coerceIn(1.0, 3.0).toFloat())
+      .putBoolean(KEY_LOCAL_SERVER_ENABLED, config.localServerEnabled)
+      .putInt(KEY_LOCAL_SERVER_PORT, config.localServerPort.coerceIn(1024, 65535))
+      .putString(KEY_LOCAL_SERVER_KEY, config.localServerKey.trim())
+      .putBoolean(KEY_TG_BOT_POLLING, config.tgBotPollingEnabled)
+      .apply()
+  }
+
+  fun loadLastEmployeeId(): String? = prefs.getString(KEY_LAST_EMPLOYEE, null)
+
+  fun saveLastEmployeeId(id: String) {
+    prefs.edit().putString(KEY_LAST_EMPLOYEE, id).apply()
+  }
+
+  fun loadPermissions(): Map<UserRole, RolePermission> {
+    val raw = prefs.getString(KEY_PERMISSIONS_JSON, null) ?: return DefaultPermissions.defaultMap()
+    return runCatching {
+        val root = JSONObject(raw)
+        UserRole.entries.associateWith { role ->
+          val def = DefaultPermissions.forRole(role)
+          val obj = root.optJSONObject(role.name) ?: return@associateWith def
+          if (role == UserRole.ADMIN) {
+            def
+          } else {
+            RolePermission(
+              role = role,
+              canViewFloor = obj.optBoolean("canViewFloor", def.canViewFloor),
+              canViewMachines = obj.optBoolean("canViewMachines", def.canViewMachines),
+              canControlMachines = obj.optBoolean("canControlMachines", def.canControlMachines),
+              canControlAllMachines =
+                obj.optBoolean("canControlAllMachines", def.canControlAllMachines),
+              canReportScrap = obj.optBoolean("canReportScrap", def.canReportScrap),
+              canUseSos = obj.optBoolean("canUseSos", def.canUseSos),
+              canAcceptSos = obj.optBoolean("canAcceptSos", def.canAcceptSos),
+              canViewTimesheet = obj.optBoolean("canViewTimesheet", def.canViewTimesheet),
+              canViewAllTimesheets = obj.optBoolean("canViewAllTimesheets", def.canViewAllTimesheets),
+              canEditTimesheet = obj.optBoolean("canEditTimesheet", def.canEditTimesheet),
+              canExportReports = obj.optBoolean("canExportReports", def.canExportReports),
+              canManageSettings = obj.optBoolean("canManageSettings", def.canManageSettings),
+            )
+          }
+        }
+      }
+      .getOrDefault(DefaultPermissions.defaultMap())
+  }
+
+  fun savePermissions(map: Map<UserRole, RolePermission>) {
+    val root = JSONObject()
+    map.forEach { (role, p) ->
+      root.put(
+        role.name,
+        JSONObject()
+          .put("canViewFloor", p.canViewFloor)
+          .put("canViewMachines", p.canViewMachines)
+          .put("canControlMachines", p.canControlMachines)
+          .put("canControlAllMachines", p.canControlAllMachines)
+          .put("canReportScrap", p.canReportScrap)
+          .put("canUseSos", p.canUseSos)
+          .put("canAcceptSos", p.canAcceptSos)
+          .put("canViewTimesheet", p.canViewTimesheet)
+          .put("canViewAllTimesheets", p.canViewAllTimesheets)
+          .put("canEditTimesheet", p.canEditTimesheet)
+          .put("canExportReports", p.canExportReports)
+          .put("canManageSettings", p.canManageSettings),
+      )
+    }
+    prefs.edit().putString(KEY_PERMISSIONS_JSON, root.toString()).apply()
+  }
+
+  companion object {
+    private const val PREFS_NAME = "cnc_plus_wpa_prefs"
+    private const val KEY_DEVICE_ID = "device_id"
+    private const val KEY_WORKSHOP_NAME = "workshop_name"
+    private const val KEY_LANGUAGE = "language_code"
+    private const val KEY_SERVER_URL = "server_url"
+    private const val KEY_SERVER_KEY = "server_key"
+    private const val KEY_AUTO_SYNC_SEC = "auto_sync_sec"
+    private const val KEY_BG_MONITOR = "bg_monitor_enabled"
+    private const val KEY_TG_TOKEN = "tg_token"
+    private const val KEY_TG_CHAT_ID = "tg_chat_id"
+    private const val KEY_TG_ADMIN_ID = "tg_admin_id"
+    private const val KEY_TG_SOS = "tg_sos"
+    private const val KEY_TG_PAUSE = "tg_pause"
+    private const val KEY_TG_LOW_BAR = "tg_low_bar"
+    private const val KEY_TG_SHIFT = "tg_shift"
+    private const val KEY_GS_URL = "gs_url"
+    private const val KEY_DARK_THEME = "dark_theme"
+    private const val KEY_LAST_SYNC = "last_sync"
+    private const val KEY_NIGHT_BONUS = "night_bonus"
+    private const val KEY_OT_MULT = "ot_mult"
+    private const val KEY_LAST_EMPLOYEE = "last_employee"
+    private const val KEY_PERMISSIONS_JSON = "permissions_json"
+    private const val KEY_LOCAL_SERVER_ENABLED = "local_server_enabled"
+    private const val KEY_LOCAL_SERVER_PORT = "local_server_port"
+    private const val KEY_LOCAL_SERVER_KEY = "local_server_key"
+    private const val KEY_TG_BOT_POLLING = "tg_bot_polling"
+  }
+}

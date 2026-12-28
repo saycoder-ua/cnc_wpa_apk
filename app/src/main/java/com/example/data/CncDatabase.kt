@@ -1,0 +1,1123 @@
+package com.example.data
+
+import android.content.Context
+import androidx.room.Database
+import androidx.room.Room
+import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
+import com.example.security.PinSecurity
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.util.UUID
+
+@Database(
+  entities =
+    [
+      MachineEntity::class,
+      DowntimeEventEntity::class,
+      DefectRecordEntity::class,
+      SosAlertEntity::class,
+      EmployeeEntity::class,
+      ShiftTemplateEntity::class,
+      TimesheetEntryEntity::class,
+      RegistrationRequestEntity::class,
+      AuditLogEntity::class,
+      ProductionOrderEntity::class,
+      ShiftHandoverEntity::class,
+      InventoryItemEntity::class,
+      InventoryMovementEntity::class,
+      ShiftChecklistEntity::class,
+      QualityInspectionEntity::class,
+    ],
+  version = 6,
+  exportSchema = false,
+)
+abstract class CncDatabase : RoomDatabase() {
+  abstract fun machineDao(): MachineDao
+  abstract fun downtimeDao(): DowntimeDao
+  abstract fun defectDao(): DefectDao
+  abstract fun sosDao(): SosDao
+  abstract fun employeeDao(): EmployeeDao
+  abstract fun shiftTemplateDao(): ShiftTemplateDao
+  abstract fun timesheetDao(): TimesheetDao
+  abstract fun registrationDao(): RegistrationDao
+  abstract fun auditDao(): AuditDao
+  abstract fun productionOrderDao(): ProductionOrderDao
+  abstract fun shiftHandoverDao(): ShiftHandoverDao
+  abstract fun inventoryDao(): InventoryDao
+  abstract fun shiftChecklistDao(): ShiftChecklistDao
+  abstract fun qualityInspectionDao(): QualityInspectionDao
+
+  companion object {
+    @Volatile private var instance: CncDatabase? = null
+
+    val MIGRATION_2_3 =
+      object : Migration(2, 3) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+          db.execSQL("ALTER TABLE machines ADD COLUMN workshop TEXT NOT NULL DEFAULT 'Цех №1'")
+        }
+      }
+
+    val MIGRATION_3_4 =
+      object : Migration(3, 4) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+          db.execSQL("ALTER TABLE machines ADD COLUMN barMaterialItemId TEXT")
+          db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `inventory_items` (
+              `id` TEXT NOT NULL,
+              `sku` TEXT NOT NULL,
+              `name` TEXT NOT NULL,
+              `category` TEXT NOT NULL,
+              `materialGrade` TEXT NOT NULL,
+              `diameterMm` REAL NOT NULL,
+              `unitLengthMm` REAL NOT NULL,
+              `unit` TEXT NOT NULL,
+              `quantity` REAL NOT NULL,
+              `minQuantity` REAL NOT NULL,
+              `location` TEXT NOT NULL,
+              `updatedAt` INTEGER NOT NULL,
+              PRIMARY KEY(`id`)
+            )
+            """.trimIndent()
+          )
+          db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `inventory_movements` (
+              `id` TEXT NOT NULL,
+              `itemId` TEXT NOT NULL,
+              `itemName` TEXT NOT NULL,
+              `type` TEXT NOT NULL,
+              `quantityDelta` REAL NOT NULL,
+              `balanceAfter` REAL NOT NULL,
+              `employeeId` TEXT,
+              `employeeName` TEXT NOT NULL,
+              `machineId` TEXT,
+              `machineCode` TEXT NOT NULL,
+              `note` TEXT NOT NULL,
+              `createdAt` INTEGER NOT NULL,
+              PRIMARY KEY(`id`)
+            )
+            """.trimIndent()
+          )
+        }
+      }
+
+    val MIGRATION_4_5 =
+      object : Migration(4, 5) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+          db.execSQL("ALTER TABLE production_orders ADD COLUMN updatedAt INTEGER NOT NULL DEFAULT 0")
+          db.execSQL("ALTER TABLE production_orders ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+          db.execSQL("ALTER TABLE production_orders ADD COLUMN synced INTEGER NOT NULL DEFAULT 0")
+          db.execSQL("ALTER TABLE shift_handovers ADD COLUMN synced INTEGER NOT NULL DEFAULT 0")
+          db.execSQL("ALTER TABLE inventory_items ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+          db.execSQL("ALTER TABLE inventory_items ADD COLUMN synced INTEGER NOT NULL DEFAULT 0")
+          db.execSQL("ALTER TABLE inventory_movements ADD COLUMN synced INTEGER NOT NULL DEFAULT 0")
+          db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `shift_checklists` (
+              `id` TEXT NOT NULL,
+              `machineId` TEXT NOT NULL,
+              `machineCode` TEXT NOT NULL,
+              `operatorId` TEXT,
+              `operatorName` TEXT NOT NULL,
+              `overallStatus` TEXT NOT NULL,
+              `checksJson` TEXT NOT NULL,
+              `note` TEXT NOT NULL,
+              `createdAt` INTEGER NOT NULL,
+              `synced` INTEGER NOT NULL,
+              PRIMARY KEY(`id`)
+            )
+            """.trimIndent()
+          )
+        }
+      }
+
+    val MIGRATION_5_6 =
+      object : Migration(5, 6) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+          db.execSQL("ALTER TABLE defect_records ADD COLUMN operationName TEXT NOT NULL DEFAULT ''")
+          db.execSQL("ALTER TABLE defect_records ADD COLUMN toolRef TEXT NOT NULL DEFAULT ''")
+          db.execSQL("ALTER TABLE defect_records ADD COLUMN photoPath TEXT NOT NULL DEFAULT ''")
+          db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `quality_inspections` (
+              `id` TEXT NOT NULL,
+              `machineId` TEXT NOT NULL,
+              `machineCode` TEXT NOT NULL,
+              `workshop` TEXT NOT NULL,
+              `partCode` TEXT NOT NULL,
+              `batchCode` TEXT NOT NULL,
+              `operationName` TEXT NOT NULL,
+              `toolRef` TEXT NOT NULL,
+              `inspectorId` TEXT,
+              `inspectorName` TEXT NOT NULL,
+              `verdict` TEXT NOT NULL,
+              `measurementsJson` TEXT NOT NULL,
+              `note` TEXT NOT NULL,
+              `photoPath` TEXT NOT NULL,
+              `createdAt` INTEGER NOT NULL,
+              `synced` INTEGER NOT NULL,
+              PRIMARY KEY(`id`)
+            )
+            """.trimIndent()
+          )
+        }
+      }
+
+    fun getInstance(context: Context): CncDatabase {
+      return instance
+        ?: synchronized(this) {
+          instance
+            ?: Room.databaseBuilder(
+                context.applicationContext,
+                CncDatabase::class.java,
+                "cnc_plus_wpa.db",
+              )
+              .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+              .fallbackToDestructiveMigration(dropAllTables = true)
+              .build()
+              .also { instance = it }
+        }
+    }
+  }
+}
+
+/**
+ * First-launch workshop initializer matching CNC Plus WPA README defaults
+ * (Admin PIN 0000 flagged mustChangePin = true, demo operators 1111/2222).
+ */
+object WorkshopSeeder {
+  suspend fun seedIfEmpty(db: CncDatabase, deviceId: String) {
+    if (db.employeeDao().getAll().isNotEmpty()) return
+
+    val now = System.currentTimeMillis()
+
+    val adminId = "emp-admin"
+    val op1Id = "emp-op-1"
+    val op2Id = "emp-op-2"
+    val accId = "emp-acc-1"
+
+    val employees =
+      listOf(
+        EmployeeEntity(
+          id = adminId,
+          fullName = "Соколов Дмитрий",
+          role = UserRole.ADMIN.name,
+          pinHash = PinSecurity.hashPin("0000"),
+          hourlyRate = 950.0,
+          shiftType = "SHIFT_5_2",
+          telegramId = "",
+          assignedMachineIds = "",
+          isActive = true,
+          mustChangePin = true, // Matches spec: factory PIN 0000 must be changed
+          accessKeyHash = PinSecurity.hashToken(PinSecurity.generateAccessKeyToken()),
+          updatedAt = now,
+        ),
+        EmployeeEntity(
+          id = op1Id,
+          fullName = "Ковалёв Андрей",
+          role = UserRole.OPERATOR.name,
+          pinHash = PinSecurity.hashPin("1111"),
+          hourlyRate = 680.0,
+          shiftType = "SHIFT_12H",
+          telegramId = "",
+          assignedMachineIds = "m-01,m-02,m-03",
+          isActive = true,
+          mustChangePin = false,
+          accessKeyHash = PinSecurity.hashToken(PinSecurity.generateAccessKeyToken()),
+          updatedAt = now,
+        ),
+        EmployeeEntity(
+          id = op2Id,
+          fullName = "Морозова Елена",
+          role = UserRole.OPERATOR.name,
+          pinHash = PinSecurity.hashPin("2222"),
+          hourlyRate = 710.0,
+          shiftType = "SHIFT_12H",
+          telegramId = "",
+          assignedMachineIds = "m-04,m-05,m-06",
+          isActive = true,
+          mustChangePin = false,
+          accessKeyHash = PinSecurity.hashToken(PinSecurity.generateAccessKeyToken()),
+          updatedAt = now,
+        ),
+        EmployeeEntity(
+          id = accId,
+          fullName = "Волкова Ирина",
+          role = UserRole.ACCOUNTANT.name,
+          pinHash = PinSecurity.hashPin("3333"),
+          hourlyRate = 780.0,
+          shiftType = "SHIFT_5_2",
+          telegramId = "",
+          assignedMachineIds = "",
+          isActive = true,
+          mustChangePin = false,
+          accessKeyHash = PinSecurity.hashToken(PinSecurity.generateAccessKeyToken()),
+          updatedAt = now,
+        ),
+      )
+
+    val shiftTemplates =
+      listOf(
+        ShiftTemplateEntity(
+          id = "shift-12-day",
+          name = "Дневная 12 ч",
+          shortCode = "Д12",
+          hours = 11.5,
+          nightHours = 0.0,
+          startHour = 8,
+          endHour = 20,
+          multiplier = 1.0,
+          isDefault = true,
+        ),
+        ShiftTemplateEntity(
+          id = "shift-12-night",
+          name = "Ночная 12 ч",
+          shortCode = "Н12",
+          hours = 11.5,
+          nightHours = 8.0,
+          startHour = 20,
+          endHour = 8,
+          multiplier = 1.0,
+          isDefault = true,
+        ),
+        ShiftTemplateEntity(
+          id = "shift-5-2",
+          name = "Пятидневка 5/2",
+          shortCode = "5/2",
+          hours = 8.0,
+          nightHours = 0.0,
+          startHour = 8,
+          endHour = 17,
+          multiplier = 1.0,
+          isDefault = true,
+        ),
+      )
+
+    val machines =
+      listOf(
+        MachineEntity(
+          id = "m-01",
+          code = "ЧПУ-01",
+          name = "Haas ST-20Y",
+          machineType = "Токарный",
+          workshop = "Цех №1",
+          status = MachineStatus.RUNNING.name,
+          assignedOperatorId = op1Id,
+          currentOrder = "Вал-420-А (Ст.45)",
+          targetQty = 240,
+          completedQty = 168,
+          scrapQty = 2,
+          cycleTimeSec = 135,
+          seriesStartMillis = now - 8_400_000L,
+          elapsedRunMillis = 7_920_000L,
+          lastTickMillis = now,
+          barStockEnabled = true,
+          barLengthMm = 3000.0,
+          partLengthMm = 68.0,
+          cutoffMm = 3.0,
+          barRemainingMm = 1490.0,
+          barTotalCount = 4,
+          autoPauseOnLowBar = true,
+          barMaterialItemId = "inv-bar-1",
+          updatedAt = now,
+          updatedByDeviceId = deviceId,
+        ),
+        MachineEntity(
+          id = "m-02",
+          code = "ЧПУ-02",
+          name = "DMG Mori CLX 350",
+          machineType = "Токарный",
+          workshop = "Цех №1",
+          status = MachineStatus.RUNNING.name,
+          assignedOperatorId = op1Id,
+          currentOrder = "Втулка-118 (БрАЖ)",
+          targetQty = 500,
+          completedQty = 412,
+          scrapQty = 1,
+          cycleTimeSec = 34,
+          seriesStartMillis = now - 14_000_000L,
+          elapsedRunMillis = 12_900_000L,
+          lastTickMillis = now,
+          barStockEnabled = true,
+          barLengthMm = 2500.0,
+          partLengthMm = 28.0,
+          cutoffMm = 2.5,
+          barRemainingMm = 215.0, // Low bar warning visual!
+          barTotalCount = 5,
+          autoPauseOnLowBar = true,
+          barMaterialItemId = "inv-bar-2",
+          updatedAt = now,
+          updatedByDeviceId = deviceId,
+        ),
+        MachineEntity(
+          id = "m-03",
+          code = "ЧПУ-03",
+          name = "Doosan Puma 2100",
+          machineType = "Токарный",
+          workshop = "Цех №1",
+          status = MachineStatus.PAUSED.name,
+          assignedOperatorId = op1Id,
+          currentOrder = "Штуцер-M20 (12Х18Н10Т)",
+          targetQty = 300,
+          completedQty = 114,
+          scrapQty = 3,
+          cycleTimeSec = 65,
+          seriesStartMillis = now - 9_200_000L,
+          elapsedRunMillis = 6_400_000L,
+          lastTickMillis = now - 420_000L,
+          currentDowntimeReasonCode = 2,
+          barStockEnabled = true,
+          barLengthMm = 3000.0,
+          partLengthMm = 54.0,
+          cutoffMm = 3.0,
+          barRemainingMm = 2280.0,
+          barTotalCount = 2,
+          autoPauseOnLowBar = true,
+          barMaterialItemId = "inv-bar-3",
+          updatedAt = now,
+          updatedByDeviceId = deviceId,
+        ),
+        MachineEntity(
+          id = "m-04",
+          code = "ЧПУ-04",
+          name = "Haas VF-2SS",
+          machineType = "Фрезерный",
+          workshop = "Цех №2",
+          status = MachineStatus.RUNNING.name,
+          assignedOperatorId = op2Id,
+          currentOrder = "Корпус-74 (Д16Т)",
+          targetQty = 80,
+          completedQty = 54,
+          scrapQty = 0,
+          cycleTimeSec = 240,
+          seriesStartMillis = now - 13_500_000L,
+          elapsedRunMillis = 12_100_000L,
+          lastTickMillis = now,
+          barStockEnabled = false,
+          barLengthMm = 0.0,
+          partLengthMm = 0.0,
+          cutoffMm = 0.0,
+          barRemainingMm = 0.0,
+          barTotalCount = 0,
+          autoPauseOnLowBar = false,
+          updatedAt = now,
+          updatedByDeviceId = deviceId,
+        ),
+        MachineEntity(
+          id = "m-05",
+          code = "ЧПУ-05",
+          name = "Fanuc Robodrill",
+          machineType = "Фрезерный",
+          workshop = "Цех №2",
+          status = MachineStatus.SETUP.name,
+          assignedOperatorId = op2Id,
+          currentOrder = "Кронштейн-205 (АМг6)",
+          targetQty = 150,
+          completedQty = 0,
+          scrapQty = 0,
+          cycleTimeSec = 95,
+          seriesStartMillis = 0L,
+          elapsedRunMillis = 0L,
+          lastTickMillis = 0L,
+          currentDowntimeReasonCode = 1,
+          barStockEnabled = false,
+          updatedAt = now,
+          updatedByDeviceId = deviceId,
+        ),
+        MachineEntity(
+          id = "m-06",
+          code = "ЧПУ-06",
+          name = "Citizen Cincom L20",
+          machineType = "Автомат продольного точения",
+          workshop = "Цех №2",
+          status = MachineStatus.ALARM.name,
+          assignedOperatorId = op2Id,
+          currentOrder = "Ось-8x45 (40Х)",
+          targetQty = 1000,
+          completedQty = 620,
+          scrapQty = 5,
+          cycleTimeSec = 22,
+          seriesStartMillis = now - 16_000_000L,
+          elapsedRunMillis = 13_200_000L,
+          lastTickMillis = now - 180_000L,
+          currentDowntimeReasonCode = 5,
+          barStockEnabled = true,
+          barLengthMm = 3000.0,
+          partLengthMm = 45.0,
+          cutoffMm = 2.0,
+          barRemainingMm = 940.0,
+          barTotalCount = 9,
+          autoPauseOnLowBar = true,
+          barMaterialItemId = "inv-bar-4",
+          updatedAt = now,
+          updatedByDeviceId = deviceId,
+        ),
+      )
+
+    val dayMs = 86_400_000L
+    val downtimes =
+      listOf(
+        DowntimeEventEntity(
+          id = "dt-1",
+          machineId = "m-03",
+          machineCode = "ЧПУ-03",
+          reasonCode = 2,
+          reasonLabel = DowntimeCatalog.labelFor(2),
+          note = "Скол отрезной пластины MGMN300",
+          startedAt = now - 420_000L,
+          operatorId = op1Id,
+          operatorName = "Ковалёв Андрей",
+        ),
+        DowntimeEventEntity(
+          id = "dt-2",
+          machineId = "m-06",
+          machineCode = "ЧПУ-06",
+          reasonCode = 5,
+          reasonLabel = DowntimeCatalog.labelFor(5),
+          note = "Ошибка сервопривода оси Z1",
+          startedAt = now - 180_000L,
+          operatorId = op2Id,
+          operatorName = "Морозова Елена",
+        ),
+        DowntimeEventEntity(
+          id = "dt-3",
+          machineId = "m-01",
+          machineCode = "ЧПУ-01",
+          reasonCode = 4,
+          reasonLabel = DowntimeCatalog.labelFor(4),
+          note = "Плановый замер партии 100 шт",
+          startedAt = now - 5_400_000L,
+          endedAt = now - 4_920_000L,
+          durationSec = 480L,
+          operatorId = op1Id,
+          operatorName = "Ковалёв Андрей",
+        ),
+        DowntimeEventEntity(
+          id = "dt-4",
+          machineId = "m-02",
+          machineCode = "ЧПУ-02",
+          reasonCode = 3,
+          reasonLabel = DowntimeCatalog.labelFor(3),
+          note = "Ожидание прутка БрАЖ Ø32",
+          startedAt = now - 2 * dayMs,
+          endedAt = now - 2 * dayMs + 2_100_000L,
+          durationSec = 2100L,
+          operatorId = op1Id,
+          operatorName = "Ковалёв Андрей",
+        ),
+        DowntimeEventEntity(
+          id = "dt-5",
+          machineId = "m-05",
+          machineCode = "ЧПУ-05",
+          reasonCode = 1,
+          reasonLabel = DowntimeCatalog.labelFor(1),
+          note = "Переналадка оснастки под новую серию",
+          startedAt = now - 3 * dayMs,
+          endedAt = now - 3 * dayMs + 2_700_000L,
+          durationSec = 2700L,
+          operatorId = op2Id,
+          operatorName = "Морозова Елена",
+        ),
+        DowntimeEventEntity(
+          id = "dt-6",
+          machineId = "m-04",
+          machineCode = "ЧПУ-04",
+          reasonCode = 6,
+          reasonLabel = DowntimeCatalog.labelFor(6),
+          note = "Плановое ТО СОЖ и фильтров",
+          startedAt = now - 4 * dayMs,
+          endedAt = now - 4 * dayMs + 1_800_000L,
+          durationSec = 1800L,
+          operatorId = op2Id,
+          operatorName = "Морозова Елена",
+        ),
+        DowntimeEventEntity(
+          id = "dt-7",
+          machineId = "m-01",
+          machineCode = "ЧПУ-01",
+          reasonCode = 2,
+          reasonLabel = DowntimeCatalog.labelFor(2),
+          note = "Замена черновой пластины CNMG",
+          startedAt = now - 5 * dayMs,
+          endedAt = now - 5 * dayMs + 1_320_000L,
+          durationSec = 1320L,
+          operatorId = op1Id,
+          operatorName = "Ковалёв Андрей",
+        ),
+        DowntimeEventEntity(
+          id = "dt-8",
+          machineId = "m-06",
+          machineCode = "ЧПУ-06",
+          reasonCode = 5,
+          reasonLabel = DowntimeCatalog.labelFor(5),
+          note = "Сброс датчика двери",
+          startedAt = now - 12 * dayMs,
+          endedAt = now - 12 * dayMs + 3_300_000L,
+          durationSec = 3300L,
+          operatorId = op2Id,
+          operatorName = "Морозова Елена",
+        ),
+        DowntimeEventEntity(
+          id = "dt-9",
+          machineId = "m-03",
+          machineCode = "ЧПУ-03",
+          reasonCode = 7,
+          reasonLabel = DowntimeCatalog.labelFor(7),
+          note = "Ожидание программы ЧПУ от технолога",
+          startedAt = now - 15 * dayMs,
+          endedAt = now - 15 * dayMs + 1_500_000L,
+          durationSec = 1500L,
+          operatorId = op1Id,
+          operatorName = "Ковалёв Андрей",
+        ),
+        DowntimeEventEntity(
+          id = "dt-10",
+          machineId = "m-04",
+          machineCode = "ЧПУ-04",
+          reasonCode = 8,
+          reasonLabel = DowntimeCatalog.labelFor(8),
+          note = "Очистка стружки из конвейера",
+          startedAt = now - 18 * dayMs,
+          endedAt = now - 18 * dayMs + 900_000L,
+          durationSec = 900L,
+          operatorId = op2Id,
+          operatorName = "Морозова Елена",
+        ),
+      )
+
+    val defects =
+      listOf(
+        DefectRecordEntity(
+          id = "def-1",
+          machineId = "m-01",
+          machineCode = "ЧПУ-01",
+          partCode = "Вал-420-А",
+          qty = 2,
+          reason = "Выход за допуск Ø24 h7",
+          note = "При нагреве резца",
+          operatorId = op1Id,
+          operatorName = "Ковалёв Андрей",
+          operationName = "Токарна чистова",
+          toolRef = "CNMG 120408",
+          createdAt = now - 3_600_000L,
+        ),
+        DefectRecordEntity(
+          id = "def-2",
+          machineId = "m-03",
+          machineCode = "ЧПУ-03",
+          partCode = "Штуцер-M20",
+          qty = 3,
+          reason = "Задир резьбы",
+          operatorId = op1Id,
+          operatorName = "Ковалёв Андрей",
+          operationName = "Різьба",
+          toolRef = "MGMN300-M",
+          createdAt = now - 1_800_000L,
+        ),
+        DefectRecordEntity(
+          id = "def-3",
+          machineId = "m-06",
+          machineCode = "ЧПУ-06",
+          partCode = "Ось-8x45",
+          qty = 5,
+          reason = "Биение торца",
+          operatorId = op2Id,
+          operatorName = "Морозова Елена",
+          operationName = "Відрізка",
+          toolRef = "MGMN300-M",
+          createdAt = now - 900_000L,
+        ),
+      )
+
+    val sosAlerts =
+      listOf(
+        SosAlertEntity(
+          id = "sos-1",
+          machineId = "m-06",
+          machineName = "ЧПУ-06 · Citizen Cincom L20",
+          category = SosCategory.SETTER.name,
+          message = "Ошибка сервопривода Z1, требуется наладчик",
+          requestedByEmployeeId = op2Id,
+          requestedByName = "Морозова Елена",
+          createdAt = now - 165_000L,
+          status = SosStatus.OPEN.name,
+        ),
+        SosAlertEntity(
+          id = "sos-2",
+          machineId = "m-03",
+          machineName = "ЧПУ-03 · Doosan Puma 2100",
+          category = SosCategory.TOOL.name,
+          message = "Нужны отрезные пластины 3 мм (нержавейка)",
+          requestedByEmployeeId = op1Id,
+          requestedByName = "Ковалёв Андрей",
+          createdAt = now - 620_000L,
+          acceptedByEmployeeId = adminId,
+          acceptedByName = "Соколов Дмитрий",
+          acceptedAt = now - 535_000L,
+          responseTimeSec = 85L,
+          status = SosStatus.ACCEPTED.name,
+        ),
+        SosAlertEntity(
+          id = "sos-3",
+          machineId = "m-02",
+          machineName = "ЧПУ-02 · DMG Mori CLX 350",
+          category = SosCategory.MATERIAL.name,
+          message = "Подвезти пруток БрАЖ Ø32",
+          requestedByEmployeeId = op1Id,
+          requestedByName = "Ковалёв Андрей",
+          createdAt = now - 3_900_000L,
+          acceptedByEmployeeId = adminId,
+          acceptedByName = "Соколов Дмитрий",
+          acceptedAt = now - 3_780_000L,
+          responseTimeSec = 120L,
+          resolvedAt = now - 3_300_000L,
+          status = SosStatus.RESOLVED.name,
+        ),
+      )
+
+    // Seed sample timesheet entries for current month up to today
+    val today = LocalDate.now()
+    val fmt = DateTimeFormatter.ISO_LOCAL_DATE
+    val timesheets = mutableListOf<TimesheetEntryEntity>()
+    for (day in 1..today.dayOfMonth.coerceAtMost(27)) {
+      val date = today.withDayOfMonth(day)
+      val dow = date.dayOfWeek.value // 1..7
+      val dateIso = date.format(fmt)
+
+      // Admin & Accountant on 5/2
+      if (dow <= 5) {
+        timesheets +=
+          TimesheetEntryEntity(
+            id = "${adminId}_$dateIso",
+            employeeId = adminId,
+            dateIso = dateIso,
+            shiftTemplateId = "shift-5-2",
+            shiftLabel = "5/2",
+            plannedHours = 8.0,
+            actualHours = 8.0,
+            updatedAt = now,
+            updatedByDeviceId = deviceId,
+          )
+        timesheets +=
+          TimesheetEntryEntity(
+            id = "${accId}_$dateIso",
+            employeeId = accId,
+            dateIso = dateIso,
+            shiftTemplateId = "shift-5-2",
+            shiftLabel = "5/2",
+            plannedHours = 8.0,
+            actualHours = 8.0,
+            updatedAt = now,
+            updatedByDeviceId = deviceId,
+          )
+      }
+      // Operators on 2/2 12h rotating
+      val mod = (day - 1) % 4
+      if (mod == 0 || mod == 1) {
+        val isNight = ((day - 1) / 4) % 2 == 1
+        timesheets +=
+          TimesheetEntryEntity(
+            id = "${op1Id}_$dateIso",
+            employeeId = op1Id,
+            dateIso = dateIso,
+            shiftTemplateId = if (isNight) "shift-12-night" else "shift-12-day",
+            shiftLabel = if (isNight) "Н12" else "Д12",
+            plannedHours = 11.5,
+            actualHours = if (day % 5 == 0) 13.0 else 11.5,
+            overtimeHours = if (day % 5 == 0) 1.5 else 0.0,
+            nightHours = if (isNight) 8.0 else 0.0,
+            bonusAmount = if (day == 10) 1500.0 else 0.0,
+            updatedAt = now,
+            updatedByDeviceId = deviceId,
+          )
+      } else {
+        timesheets +=
+          TimesheetEntryEntity(
+            id = "${op2Id}_$dateIso",
+            employeeId = op2Id,
+            dateIso = dateIso,
+            shiftTemplateId = "shift-12-day",
+            shiftLabel = "Д12",
+            plannedHours = 11.5,
+            actualHours = 11.5,
+            updatedAt = now,
+            updatedByDeviceId = deviceId,
+          )
+      }
+    }
+
+    val initialAudit =
+      listOf(
+        AuditLogEntity(
+          id = UUID.randomUUID().toString(),
+          timestamp = now - 600_000L,
+          actorId = adminId,
+          actorName = "Система",
+          actorRole = UserRole.ADMIN.name,
+          action = "INIT",
+          target = "CNC Plus WPA",
+          details = "Созданы стартовые учётные записи. Требуется смена заводского PIN администратора (0000).",
+        )
+      )
+
+    val sampleOrders =
+      listOf(
+        ProductionOrderEntity(
+          id = "ord-1",
+          machineId = "m-01",
+          partCode = "Вал-420-А",
+          material = "Ст.45 Ø40",
+          targetQty = 240,
+          completedQty = 168,
+          cycleTimeSec = 52,
+          priority = 1,
+          status = "ACTIVE",
+        ),
+        ProductionOrderEntity(
+          id = "ord-2",
+          machineId = "m-01",
+          partCode = "Фланець-88",
+          material = "40Х Ø60",
+          targetQty = 120,
+          completedQty = 0,
+          cycleTimeSec = 78,
+          priority = 2,
+          status = "QUEUED",
+        ),
+        ProductionOrderEntity(
+          id = "ord-3",
+          machineId = "m-02",
+          partCode = "Втулка-118",
+          material = "БрАЖ Ø32",
+          targetQty = 500,
+          completedQty = 412,
+          cycleTimeSec = 34,
+          priority = 1,
+          status = "ACTIVE",
+        ),
+        ProductionOrderEntity(
+          id = "ord-4",
+          machineId = "m-02",
+          partCode = "Шайба-M16",
+          material = "Ст.20 Ø28",
+          targetQty = 800,
+          completedQty = 0,
+          cycleTimeSec = 19,
+          priority = 2,
+          status = "QUEUED",
+        ),
+        ProductionOrderEntity(
+          id = "ord-5",
+          machineId = "m-04",
+          partCode = "Корпус-74",
+          material = "Д16Т плита",
+          targetQty = 80,
+          completedQty = 54,
+          cycleTimeSec = 240,
+          priority = 1,
+          status = "ACTIVE",
+        ),
+      )
+
+    val sampleHandovers =
+      listOf(
+        ShiftHandoverEntity(
+          id = "ho-1",
+          shiftLabel = "Нічна 12 год",
+          handoverFromName = "Морозова Елена",
+          handoverToName = "Ковалёв Андрей",
+          producedQty = 485,
+          scrapQty = 4,
+          downtimeCount = 3,
+          openSosCount = 0,
+          note = "На ЧПУ-02 залишилось мало прутка БрАЖ Ø32, перевірити різець на ЧПУ-03.",
+          createdAt = now - 28_800_000L,
+        ),
+        ShiftHandoverEntity(
+          id = "ho-2",
+          shiftLabel = "Денна 12 год",
+          handoverFromName = "Ковалёв Андрей",
+          handoverToName = "Соколов Дмитрий",
+          producedQty = 612,
+          scrapQty = 6,
+          downtimeCount = 2,
+          openSosCount = 1,
+          note = "Серія Вал-420-А йде стабільно. На ЧПУ-06 помилка Z1 — викликано налагоджувальника.",
+          createdAt = now - 3_600_000L,
+        ),
+      )
+
+    db.employeeDao().upsertAll(employees)
+    db.shiftTemplateDao().upsertAll(shiftTemplates)
+    db.machineDao().upsertAll(machines)
+    db.downtimeDao().upsertAll(downtimes)
+    db.defectDao().upsertAll(defects)
+    db.sosDao().upsertAll(sosAlerts)
+    db.timesheetDao().upsertAll(timesheets)
+    db.auditDao().insertAll(initialAudit)
+    db.productionOrderDao().upsertAll(sampleOrders)
+    db.shiftHandoverDao().upsertAll(sampleHandovers)
+    seedInventoryIfEmpty(db)
+    seedQualityInspectionsIfEmpty(db)
+  }
+
+  suspend fun seedQualityInspectionsIfEmpty(db: CncDatabase) {
+    if (db.qualityInspectionDao().getAll().isNotEmpty()) return
+    val now = System.currentTimeMillis()
+    val samples =
+      listOf(
+        QualityInspectionEntity(
+          id = "qc-1",
+          machineId = "m-01",
+          machineCode = "ЧПУ-01",
+          workshop = "Цех №1",
+          partCode = "Вал-420-А",
+          batchCode = "П-104",
+          operationName = "Токарна чистова",
+          toolRef = "CNMG 120408",
+          inspectorId = "emp-admin",
+          inspectorName = "Соколов Дмитрий",
+          verdict = "PASS",
+          measurementsJson =
+            """[{"param":"Діаметр Ø24 h7","nominal":24.0,"minTol":-0.021,"maxTol":0.0,"actual":23.991},{"param":"Довжина L","nominal":68.0,"minTol":-0.1,"maxTol":0.1,"actual":68.01}]""",
+          note = "Перша деталь серії відповідає кресленню",
+          createdAt = now - 5_400_000L,
+        ),
+        QualityInspectionEntity(
+          id = "qc-2",
+          machineId = "m-02",
+          machineCode = "ЧПУ-02",
+          workshop = "Цех №1",
+          partCode = "Втулка-118",
+          batchCode = "П-207",
+          operationName = "Токарна чистова",
+          toolRef = "CNMG 120408",
+          inspectorId = "emp-admin",
+          inspectorName = "Соколов Дмитрий",
+          verdict = "WARN",
+          measurementsJson =
+            """[{"param":"Зовнішній Ø32","nominal":32.0,"minTol":-0.025,"maxTol":0.025,"actual":32.023},{"param":"Внутр. Ø18 H7","nominal":18.0,"minTol":0.0,"maxTol":0.018,"actual":18.009}]""",
+          note = "Ø32 біля верхньої межі — перевірити коректор",
+          createdAt = now - 2_700_000L,
+        ),
+        QualityInspectionEntity(
+          id = "qc-3",
+          machineId = "m-06",
+          machineCode = "ЧПУ-06",
+          workshop = "Цех №2",
+          partCode = "Ось-8x45",
+          batchCode = "П-312",
+          operationName = "Відрізка",
+          toolRef = "MGMN300-M",
+          inspectorId = "emp-op-2",
+          inspectorName = "Морозова Елена",
+          verdict = "FAIL",
+          measurementsJson =
+            """[{"param":"Биття торця","nominal":0.0,"minTol":0.0,"maxTol":0.03,"actual":0.048},{"param":"Довжина L","nominal":45.0,"minTol":-0.05,"maxTol":0.05,"actual":45.02}]""",
+          note = "Перевищено биття торця, замінити відрізну пластину",
+          createdAt = now - 1_200_000L,
+        ),
+      )
+    db.qualityInspectionDao().upsertAll(samples)
+  }
+
+  suspend fun seedInventoryIfEmpty(db: CncDatabase) {
+    if (db.inventoryDao().getAllItems().isNotEmpty()) return
+    val now = System.currentTimeMillis()
+    val dayMs = 86_400_000L
+
+    val items =
+      listOf(
+        InventoryItemEntity(
+          id = "inv-bar-1",
+          sku = "BR-ST45-40",
+          name = "Пруток Ст.45 Ø40",
+          category = InventoryCategory.BAR_STOCK.name,
+          materialGrade = "Ст.45",
+          diameterMm = 40.0,
+          unitLengthMm = 3000.0,
+          unit = "шт",
+          quantity = 14.0,
+          minQuantity = 5.0,
+          location = "Стелаж А-1",
+          updatedAt = now,
+        ),
+        InventoryItemEntity(
+          id = "inv-bar-2",
+          sku = "BR-BRAZH-32",
+          name = "Пруток БрАЖ Ø32",
+          category = InventoryCategory.BAR_STOCK.name,
+          materialGrade = "БрАЖ",
+          diameterMm = 32.0,
+          unitLengthMm = 2500.0,
+          unit = "шт",
+          quantity = 2.0, // Low stock!
+          minQuantity = 4.0,
+          location = "Стелаж А-2",
+          updatedAt = now,
+        ),
+        InventoryItemEntity(
+          id = "inv-bar-3",
+          sku = "BR-12X18-30",
+          name = "Пруток 12Х18Н10Т Ø30",
+          category = InventoryCategory.BAR_STOCK.name,
+          materialGrade = "12Х18Н10Т",
+          diameterMm = 30.0,
+          unitLengthMm = 3000.0,
+          unit = "шт",
+          quantity = 7.0,
+          minQuantity = 3.0,
+          location = "Стелаж А-3",
+          updatedAt = now,
+        ),
+        InventoryItemEntity(
+          id = "inv-bar-4",
+          sku = "BR-40X-20",
+          name = "Пруток 40Х Ø20",
+          category = InventoryCategory.BAR_STOCK.name,
+          materialGrade = "40Х",
+          diameterMm = 20.0,
+          unitLengthMm = 3000.0,
+          unit = "шт",
+          quantity = 11.0,
+          minQuantity = 5.0,
+          location = "Стелаж Б-1",
+          updatedAt = now,
+        ),
+        InventoryItemEntity(
+          id = "inv-ins-1",
+          sku = "PL-MGMN300",
+          name = "Пластина відрізна MGMN300-M",
+          category = InventoryCategory.INSERT.name,
+          materialGrade = "Твердий сплав",
+          diameterMm = 3.0,
+          unitLengthMm = 0.0,
+          unit = "шт",
+          quantity = 3.0, // Low stock!
+          minQuantity = 10.0,
+          location = "Шафа І-1",
+          updatedAt = now,
+        ),
+        InventoryItemEntity(
+          id = "inv-ins-2",
+          sku = "PL-CNMG120408",
+          name = "Пластина токарна CNMG 120408",
+          category = InventoryCategory.INSERT.name,
+          materialGrade = "Твердий сплав",
+          diameterMm = 12.7,
+          unitLengthMm = 0.0,
+          unit = "шт",
+          quantity = 24.0,
+          minQuantity = 10.0,
+          location = "Шафа І-1",
+          updatedAt = now,
+        ),
+        InventoryItemEntity(
+          id = "inv-mill-1",
+          sku = "FR-EM10-Z4",
+          name = "Фреза кінцева Ø10 Z4 AlTiN",
+          category = InventoryCategory.END_MILL.name,
+          materialGrade = "VHM",
+          diameterMm = 10.0,
+          unitLengthMm = 72.0,
+          unit = "шт",
+          quantity = 6.0,
+          minQuantity = 3.0,
+          location = "Шафа І-2",
+          updatedAt = now,
+        ),
+        InventoryItemEntity(
+          id = "inv-drill-1",
+          sku = "SV-6.8-HSS",
+          name = "Свердло Ø6.8 мм під M8",
+          category = InventoryCategory.DRILL.name,
+          materialGrade = "HSS-Co",
+          diameterMm = 6.8,
+          unitLengthMm = 109.0,
+          unit = "шт",
+          quantity = 2.0, // Low stock!
+          minQuantity = 4.0,
+          location = "Шафа І-3",
+          updatedAt = now,
+        ),
+        InventoryItemEntity(
+          id = "inv-cool-1",
+          sku = "COOL-20L",
+          name = "ЗОР концентрат Blasocut",
+          category = InventoryCategory.COOLANT.name,
+          materialGrade = "Емульсія",
+          diameterMm = 0.0,
+          unitLengthMm = 0.0,
+          unit = "л",
+          quantity = 18.0,
+          minQuantity = 10.0,
+          location = "Бокс ЗОР",
+          updatedAt = now,
+        ),
+      )
+
+    val movements =
+      listOf(
+        InventoryMovementEntity(
+          id = "mv-1",
+          itemId = "inv-bar-1",
+          itemName = "Пруток Ст.45 Ø40",
+          type = MovementType.RECEIPT.name,
+          quantityDelta = 15.0,
+          balanceAfter = 15.0,
+          employeeId = "emp-admin",
+          employeeName = "Соколов Дмитрий",
+          note = "Поставка від постачальника",
+          createdAt = now - 3 * dayMs,
+        ),
+        InventoryMovementEntity(
+          id = "mv-2",
+          itemId = "inv-bar-1",
+          itemName = "Пруток Ст.45 Ø40",
+          type = MovementType.AUTO_DEDUCT.name,
+          quantityDelta = -1.0,
+          balanceAfter = 14.0,
+          employeeId = "emp-op-1",
+          employeeName = "Ковалёв Андрей",
+          machineId = "m-01",
+          machineCode = "ЧПУ-01",
+          note = "Автосписання при заміні прутка #4",
+          createdAt = now - 12_000_000L,
+        ),
+        InventoryMovementEntity(
+          id = "mv-3",
+          itemId = "inv-ins-1",
+          itemName = "Пластина відрізна MGMN300-M",
+          type = MovementType.ISSUE.name,
+          quantityDelta = -2.0,
+          balanceAfter = 3.0,
+          employeeId = "emp-op-1",
+          employeeName = "Ковалёв Андрей",
+          machineId = "m-03",
+          machineCode = "ЧПУ-03",
+          note = "Видача після сколу пластини",
+          createdAt = now - 3_600_000L,
+        ),
+        InventoryMovementEntity(
+          id = "mv-4",
+          itemId = "inv-mill-1",
+          itemName = "Фреза кінцева Ø10 Z4 AlTiN",
+          type = MovementType.ISSUE.name,
+          quantityDelta = -1.0,
+          balanceAfter = 6.0,
+          employeeId = "emp-op-2",
+          employeeName = "Морозова Елена",
+          machineId = "m-04",
+          machineCode = "ЧПУ-04",
+          note = "Вільна видача на фрезерну серію",
+          createdAt = now - dayMs,
+        ),
+      )
+
+    db.inventoryDao().upsertAllItems(items)
+    db.inventoryDao().insertAllMovements(movements)
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "CNC Plus WPA",
+  "description": "Мониторинг станков ЧПУ, ОТК и замеры с допусками, фото дефектов с камеры в Telegram, склад прутка и инструмента, QR-сканер, SOS, табель, зарплата в ₴ и синхронизация.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
