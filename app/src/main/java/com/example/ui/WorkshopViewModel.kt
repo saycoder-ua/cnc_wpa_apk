@@ -1,6 +1,10 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AppLanguage
@@ -62,6 +66,7 @@ import com.example.sync.GoogleSheetsClient
 import com.example.sync.LocalServerStatus
 import com.example.sync.LocalSyncHttpServer
 import com.example.sync.NetworkResult
+import com.example.sync.OfflineSyncQueueStore
 import com.example.sync.PendingSyncSummary
 import com.example.sync.SyncMergeEngine
 import com.example.sync.TelegramBotClient
@@ -87,6 +92,33 @@ import org.json.JSONObject
 class WorkshopViewModel(application: Application) : AndroidViewModel(application) {
   private val db = CncDatabase.getInstance(application)
   private val prefs = WorkshopPreferences(application)
+  private val offlineQueueStore = OfflineSyncQueueStore(application)
+  val offlineQueueCount: StateFlow<Int> = offlineQueueStore.pendingCount
+
+  private val connectivityManager =
+    application.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+  private var networkCallbackRegistered = false
+  private val reconnectCallback =
+    object : ConnectivityManager.NetworkCallback() {
+      override fun onAvailable(network: Network) {
+        val cfg = _config.value
+        val hasServer = cfg.serverUrl.isNotBlank() && cfg.serverKey.isNotBlank()
+        val hasPending = offlineQueueStore.pendingCount.value > 0
+        if (hasServer && (hasPending || cfg.autoSyncIntervalSec > 0) && _syncState.value != SyncStateKind.SYNCING) {
+          syncNow(silent = true)
+        }
+      }
+
+      override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+        val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        if (!validated) return
+        val cfg = _config.value
+        val hasServer = cfg.serverUrl.isNotBlank() && cfg.serverKey.isNotBlank()
+        if (hasServer && offlineQueueStore.pendingCount.value > 0 && _syncState.value != SyncStateKind.SYNCING) {
+          syncNow(silent = true)
+        }
+      }
+    }
 
   private val _config = MutableStateFlow(prefs.loadConfig())
   val config: StateFlow<WorkshopConfig> = _config.asStateFlow()
@@ -139,11 +171,13 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
         checkToolAndMaintenanceAlertsNow()
         merged.snapshot
       },
+      assetProvider = { path -> readPwaAsset(path) },
     )
   val localServerStatus: StateFlow<LocalServerStatus> = localSyncServer.status
 
   private var lastTgUpdateOffset = 0L
   private var tgUpdatesPrimedForToken = ""
+  private var lastAutoSentQrFingerprint: String? = null
 
   val machines: StateFlow<List<MachineEntity>> =
     db.machineDao().observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -241,6 +275,10 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
   init {
     viewModelScope.launch {
       WorkshopSeeder.seedIfEmpty(db, _config.value.deviceId)
+      if (!prefs.isBrigadeRosterV2Seeded()) {
+        WorkshopSeeder.ensureFourBrigadeRoster(db)
+        prefs.markBrigadeRosterV2Seeded()
+      }
       WorkshopSeeder.seedInventoryIfEmpty(db)
       WorkshopSeeder.seedQualityInspectionsIfEmpty(db)
       WorkshopSeeder.seedMaintenanceIfEmpty(db)
@@ -248,6 +286,10 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
     }
     if (_config.value.backgroundMonitorEnabled && CncNotificationHelper.hasNotificationPermission(getApplication())) {
       runCatching { MonitoringForegroundService.start(getApplication()) }
+    }
+    runCatching {
+      connectivityManager?.registerDefaultNetworkCallback(reconnectCallback)
+      networkCallbackRegistered = true
     }
     // Live 1-second clock tick for series timers & SOS response waiting timers
     viewModelScope.launch {
@@ -319,8 +361,27 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
   }
 
   override fun onCleared() {
+    if (networkCallbackRegistered) {
+      runCatching { connectivityManager?.unregisterNetworkCallback(reconnectCallback) }
+      networkCallbackRegistered = false
+    }
     localSyncServer.stop()
     super.onCleared()
+  }
+
+  private fun readPwaAsset(requestPath: String): Pair<String, ByteArray>? {
+    val clean =
+      when (requestPath) {
+        "/", "/index.html" -> "pwa/index.html" to "text/html; charset=utf-8"
+        "/manifest.webmanifest", "/manifest.json" -> "pwa/manifest.webmanifest" to "application/manifest+json; charset=utf-8"
+        "/sw.js" -> "pwa/sw.js" to "application/javascript; charset=utf-8"
+        "/sync-store.js" -> "pwa/sync-store.js" to "application/javascript; charset=utf-8"
+        else -> return null
+      }
+    return runCatching {
+      val bytes = getApplication<Application>().assets.open(clean.first).use { it.readBytes() }
+      clean.second to bytes
+    }.getOrNull()
   }
 
   fun currentPermissions(): RolePermission {
@@ -366,6 +427,9 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
         _selectedEmployeeIdForTimesheet.value = emp.id
         if (emp.roleEnum == UserRole.ADMIN) {
           updateLocalServerState(isAdmin = true)
+          if (_config.value.localServerEnabled) {
+            sendLocalServerQrToTelegram(manual = false)
+          }
         } else {
           localSyncServer.stop()
         }
@@ -429,6 +493,7 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
       if (openDt != null) {
         val durSec = ((now - openDt.startedAt) / 1000L).coerceAtLeast(0L)
         db.downtimeDao().upsert(openDt.copy(endedAt = now, durationSec = durSec, synced = false))
+        offlineQueueStore.enqueue("downtime", openDt.id, now, 2L, _config.value.deviceId)
       }
       val committedSetupMs = machine.currentSetupMillis(now)
       val start = if (machine.seriesStartMillis == 0L) now else machine.seriesStartMillis
@@ -611,22 +676,23 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
       if (openDt != null) {
         val durSec = ((now - openDt.startedAt) / 1000L).coerceAtLeast(0L)
         db.downtimeDao().upsert(openDt.copy(endedAt = now, durationSec = durSec, synced = false))
+        offlineQueueStore.enqueue("downtime", openDt.id, now, 2L, _config.value.deviceId)
       }
       val user = _currentUser.value
-      db.downtimeDao()
-        .upsert(
-          DowntimeEventEntity(
-            id = UUID.randomUUID().toString(),
-            machineId = machine.id,
-            machineCode = machine.code,
-            reasonCode = reasonCode,
-            reasonLabel = reasonLabel,
-            note = note.trim(),
-            startedAt = now,
-            operatorId = user?.id,
-            operatorName = user?.fullName.orEmpty(),
-          )
+      val newDt =
+        DowntimeEventEntity(
+          id = UUID.randomUUID().toString(),
+          machineId = machine.id,
+          machineCode = machine.code,
+          reasonCode = reasonCode,
+          reasonLabel = reasonLabel,
+          note = note.trim(),
+          startedAt = now,
+          operatorId = user?.id,
+          operatorName = user?.fullName.orEmpty(),
         )
+      db.downtimeDao().upsert(newDt)
+      offlineQueueStore.enqueue("downtime", newDt.id, now, 1L, _config.value.deviceId)
       logAudit("MACHINE_PAUSE", machine.code, "Причина #$reasonCode: $reasonLabel")
       emitMessage("${machine.code}: ${DowntimeCatalog.labelFor(reasonCode, _config.value.language)}")
       if (isAlarm || reasonCode == 5) {
@@ -719,14 +785,18 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
         }
       }
 
+      val resetTick = autoPaused || (actualDelta > 0 && machine.statusEnum == MachineStatus.RUNNING)
+      val committedElapsed =
+        if (resetTick && machine.statusEnum == MachineStatus.RUNNING) machine.currentElapsedRunMillis(now)
+        else newElapsed
       val updated =
         machine.copy(
           completedQty = newQty,
           barRemainingMm = newBarRemaining,
           status = newStatus,
           currentDowntimeReasonCode = newReason,
-          elapsedRunMillis = newElapsed,
-          lastTickMillis = if (autoPaused) now else machine.lastTickMillis,
+          elapsedRunMillis = committedElapsed,
+          lastTickMillis = if (resetTick) now else machine.lastTickMillis,
           updatedAt = now,
           updatedByDeviceId = _config.value.deviceId,
           version = machine.version + 1,
@@ -1265,6 +1335,7 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
           synced = false,
         )
       db.defectDao().upsert(record)
+      offlineQueueStore.enqueue("defect", record.id, now, 1L, _config.value.deviceId)
       val opSuffix = listOf(operationName.trim(), toolRef.trim()).filter { it.isNotBlank() }.joinToString(" · ")
       logAudit(
         "DEFECT_ADD",
@@ -1728,6 +1799,7 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
           synced = false,
         )
       db.timesheetDao().upsert(entry)
+      offlineQueueStore.enqueue("timesheet", entry.id, entry.updatedAt, entry.version, entry.updatedByDeviceId)
       logAudit("TIMESHEET_EDIT", dateIso, "Часы: ${entry.actualHours}, смена: ${entry.shiftLabel}")
       emitMessage("Сохранено за $dateIso")
     }
@@ -1796,6 +1868,9 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
           )
       }
       db.timesheetDao().upsertAll(batch)
+      batch.forEach { entry ->
+        offlineQueueStore.enqueue("timesheet", entry.id, entry.updatedAt, entry.version, entry.updatedByDeviceId)
+      }
       logAudit("TIMESHEET_FILL_RANGE", month.toString(), "Заполнено смен: ${batch.size} (${template.name})")
       emitMessage("Заполнено дней: ${batch.size}")
     }
@@ -1855,6 +1930,9 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
           )
         }
       db.timesheetDao().upsertAll(batch)
+      batch.forEach { entry ->
+        offlineQueueStore.enqueue("timesheet", entry.id, entry.updatedAt, entry.version, entry.updatedByDeviceId)
+      }
       logAudit("SHIFT_DISTRIBUTION", dateIso, "Назначено сотрудников: ${batch.size} (${template.shortCode})")
       emitMessage(
         if (lang == AppLanguage.UK) "Призначено зміну ${template.shortCode} на $dateIso (${batch.size} осіб)"
@@ -1964,7 +2042,7 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
           role = request.desiredRole,
           pinHash = PinSecurity.hashPin(initialPin),
           hourlyRate = hourlyRate.coerceAtLeast(0.0),
-          shiftType = "SHIFT_12H",
+          shiftType = "BRIGADE_1",
           telegramId = request.telegramId,
           assignedMachineIds = assignedMachineIds,
           isActive = true,
@@ -1996,7 +2074,7 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
     telegramId: String,
     assignedMachineIds: String,
     newPin: String,
-    shiftType: String = existing?.shiftType ?: "SHIFT_12_DAY",
+    shiftType: String = existing?.shiftType ?: "BRIGADE_1",
   ) {
     val user = _currentUser.value ?: return
     if (user.roleEnum != UserRole.ADMIN) {
@@ -2025,7 +2103,7 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
           role = role.name,
           pinHash = pinHash,
           hourlyRate = hourlyRate.coerceAtLeast(0.0),
-          shiftType = shiftType.ifBlank { "SHIFT_12_DAY" },
+          shiftType = shiftType.ifBlank { "BRIGADE_1" },
           telegramId = telegramId.filter { it.isDigit() || it == '-' }.take(20),
           assignedMachineIds = assignedMachineIds,
           isActive = existing?.isActive ?: true,
@@ -2119,6 +2197,116 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
       if (updated.language == AppLanguage.UK) "Новий ключ локального сервера створено"
       else "Новый ключ локального сервера создан"
     )
+  }
+
+  fun sendLocalServerQrToTelegram(manual: Boolean = false) {
+    viewModelScope.launch {
+      val cfg = _config.value
+      val lang = cfg.language
+      val uk = lang == AppLanguage.UK
+      val token = cfg.telegramBotToken.trim()
+      val targetChatId = cfg.telegramAdminId.ifBlank { cfg.telegramChatId }.trim()
+      if (token.isEmpty() || targetChatId.isEmpty()) {
+        if (manual) {
+          emitMessage(
+            if (uk) "Вкажіть Telegram Bot Token і Chat ID / Admin ID в налаштуваннях"
+            else "Укажите Telegram Bot Token и Chat ID / Admin ID в настройках"
+          )
+        }
+        return@launch
+      }
+      if (!cfg.localServerEnabled) {
+        if (manual) {
+          emitMessage(
+            if (uk) "Спочатку увімкніть локальний сервер"
+            else "Сначала включите локальный сервер"
+          )
+        }
+        return@launch
+      }
+
+      // Wait briefly for embedded HTTP server to finish binding its LAN socket.
+      var status = localSyncServer.status.value
+      var waitedMs = 0L
+      while ((!status.isRunning || status.lanUrl.isBlank()) && waitedMs < 3500L) {
+        delay(250L)
+        waitedMs += 250L
+        status = localSyncServer.status.value
+      }
+      if (!status.isRunning || status.lanUrl.isBlank()) {
+        if (manual) {
+          emitMessage(
+            if (uk) "Локальний сервер ще не запущено або немає Wi-Fi IP"
+            else "Локальный сервер ещё не запущен или нет Wi-Fi IP"
+          )
+        }
+        return@launch
+      }
+
+      val fingerprint = "${status.lanUrl}|${cfg.localServerKey}"
+      if (!manual && lastAutoSentQrFingerprint == fingerprint) {
+        return@launch
+      }
+
+      val pairingUri =
+        com.example.domain.QrPairingCodec.buildPairingUri(
+          serverUrl = status.lanUrl,
+          accessKey = cfg.localServerKey,
+          language = lang,
+        )
+      val qrFile =
+        com.example.domain.QrBitmapGenerator.savePngFile(
+          cacheDir = getApplication<Application>().cacheDir,
+          content = pairingUri,
+          sizePx = 640,
+        )
+      val esc = TelegramBotFormatter::escapeHtml
+      val caption =
+        if (uk) {
+          "📡 <b>CNC Plus WPA · Локальний сервер запущено</b>\n" +
+            "Адреса: <code>${esc(status.lanUrl)}</code>\n" +
+            "Відскануйте QR-код у додатку на екрані входу («Скан QR сервера») в тій самій Wi-Fi мережі."
+        } else {
+          "📡 <b>CNC Plus WPA · Локальный сервер запущен</b>\n" +
+            "Адрес: <code>${esc(status.lanUrl)}</code>\n" +
+            "Отсканируйте QR-код в приложении на экране входа («Скан QR сервера») в той же Wi-Fi сети."
+        }
+
+      try {
+        val result =
+          if (qrFile != null) {
+            TelegramBotClient.sendPhoto(
+              botToken = token,
+              chatId = targetChatId,
+              photoFile = qrFile,
+              caption = caption,
+              htmlMode = true,
+            )
+          } else {
+            TelegramBotClient.sendMessage(
+              botToken = token,
+              chatId = targetChatId,
+              text = caption,
+              htmlMode = true,
+            )
+          }
+        when (result) {
+          is NetworkResult.Success -> {
+            lastAutoSentQrFingerprint = fingerprint
+            logAudit("LOCAL_SERVER_QR_TG", status.lanUrl, "QR-код локального сервера отправлен в Telegram")
+            emitMessage(
+              if (uk) "QR-код сервера відправлено в Telegram"
+              else "QR-код сервера отправлен в Telegram"
+            )
+          }
+          is NetworkResult.Error -> {
+            if (manual) emitMessage(result.messageRu)
+          }
+        }
+      } finally {
+        qrFile?.delete()
+      }
+    }
   }
 
   private fun updateLocalServerState(isAdmin: Boolean) {
@@ -2437,7 +2625,11 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
   fun saveTechCard(card: TechCardEntity, archivePreviousVersions: Boolean = false) {
     val user = _currentUser.value ?: return
     val lang = _config.value.language
-    val canManage = user.roleEnum == UserRole.ADMIN || user.roleEnum == UserRole.OPERATOR || user.roleEnum == UserRole.QC_INSPECTOR
+    val canManage =
+      user.roleEnum == UserRole.ADMIN ||
+        user.roleEnum == UserRole.OPERATOR ||
+        user.roleEnum == UserRole.QC_INSPECTOR ||
+        user.roleEnum == UserRole.SETTER
     if (!canManage) {
       emitMessage(
         if (lang == AppLanguage.UK) "Недостатньо прав для редагування техкарт"
@@ -2487,7 +2679,11 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
   fun deleteTechCard(card: TechCardEntity) {
     val user = _currentUser.value ?: return
     val lang = _config.value.language
-    if (user.roleEnum != UserRole.ADMIN && user.roleEnum != UserRole.OPERATOR && user.roleEnum != UserRole.QC_INSPECTOR) {
+    if (user.roleEnum != UserRole.ADMIN &&
+      user.roleEnum != UserRole.OPERATOR &&
+      user.roleEnum != UserRole.QC_INSPECTOR &&
+      user.roleEnum != UserRole.SETTER
+    ) {
       emitMessage(
         if (lang == AppLanguage.UK) "Недостатньо прав для видалення техкарти"
         else "Недостаточно прав для удаления техкарты"
@@ -2665,8 +2861,8 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
     val lang = _config.value.language
     if (parsed == null) {
       emitMessage(
-        if (lang == AppLanguage.UK) "Невірний QR або посилання прив'язки"
-        else "Неверный QR или ссылка привязки"
+        if (lang == AppLanguage.UK) "Невірний QR або адреса сервера"
+        else "Неверный QR или адрес сервера"
       )
       return false
     }
@@ -2678,14 +2874,34 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
       )
     _config.value = updated
     prefs.saveConfig(updated)
+    _syncState.value = SyncStateKind.SYNCING
     viewModelScope.launch {
       logAudit("QR_PAIR", parsed.serverUrl, "Server linked via QR/deep link")
+      when (val pingRes = CncServerClient.ping(updated.serverUrl, updated.serverKey)) {
+        is NetworkResult.Success -> {
+          _lastPingLatencyMs.value = pingRes.data.latencyMs
+          emitMessage(
+            if (updated.language == AppLanguage.UK) {
+              "Сервер підключено (${pingRes.data.latencyMs} мс) — синхронізація…"
+            } else {
+              "Сервер подключён (${pingRes.data.latencyMs} мс) — синхронизация…"
+            }
+          )
+          syncNow(silent = false)
+        }
+        is NetworkResult.Error -> {
+          _lastPingLatencyMs.value = null
+          _syncState.value = SyncStateKind.OFFLINE_ERROR
+          emitMessage(
+            if (updated.language == AppLanguage.UK) {
+              "QR збережено (${parsed.serverUrl}), але сервер недоступний: ${pingRes.messageRu}"
+            } else {
+              "QR сохранён (${parsed.serverUrl}), но сервер недоступен: ${pingRes.messageRu}"
+            }
+          )
+        }
+      }
     }
-    emitMessage(
-      if (updated.language == AppLanguage.UK) "Сервер прив'язано: ${parsed.serverUrl}"
-      else "Сервер привязан: ${parsed.serverUrl}"
-    )
-    pingServer()
     return true
   }
 
@@ -2729,19 +2945,25 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
           _lastPingLatencyMs.value = (System.currentTimeMillis() - started).coerceAtLeast(1L)
           val report = SyncMergeEngine.merge(local, res.data)
           applySnapshot(report.snapshot)
+          offlineQueueStore.markSyncedUpTo(started)
           val updatedCfg = cfg.copy(lastSyncAt = System.currentTimeMillis())
           _config.value = updatedCfg
           prefs.saveConfig(updatedCfg)
           _syncState.value = SyncStateKind.SYNCED
           ToolAndMaintenanceAlertCoordinator.checkAndDispatch(getApplication(), db, prefs)
+          val uk = cfg.language == AppLanguage.UK
           if (!silent) {
             logAudit(
               "SYNC_OK",
               "Сервер",
-              "Станков: ${report.machinesMerged}, табель: ${report.timesheetsMerged}, заказы: ${report.ordersMerged}, склад: ${report.inventoryMerged}, событий: ${report.eventsAdded}",
+              "Станков: ${report.machinesMerged}, простои: ${report.downtimesMerged}, брак: ${report.defectsMerged}, табель: ${report.timesheetsMerged}, заказы: ${report.ordersMerged}, склад: ${report.inventoryMerged}, событий: ${report.eventsAdded}, конфликтов решено: ${report.conflictsResolved}",
             )
             emitMessage(
-              "Синхронізовано (верст.: ${report.machinesMerged}, табель: ${report.timesheetsMerged}, зам.: ${report.ordersMerged}, склад: ${report.inventoryMerged}, +${report.eventsAdded})"
+              if (uk) {
+                "Синхронізовано (верст.: ${report.machinesMerged}, простої: ${report.downtimesMerged}, брак: ${report.defectsMerged}, табель: ${report.timesheetsMerged}, конфл.: ${report.conflictsResolved})"
+              } else {
+                "Синхронизировано (ст.: ${report.machinesMerged}, простои: ${report.downtimesMerged}, брак: ${report.defectsMerged}, табель: ${report.timesheetsMerged}, конфл.: ${report.conflictsResolved})"
+              }
             )
           }
         }

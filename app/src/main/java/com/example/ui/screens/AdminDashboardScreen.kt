@@ -218,8 +218,8 @@ fun AdminDashboardScreen(
 
   Column(modifier = Modifier.fillMaxSize()) {
     LazyRow(
-      contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
+      contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+      horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
       item {
         FilterChip(
@@ -302,8 +302,8 @@ fun AdminDashboardScreen(
       AdminDashMode.LIVE -> {
         LazyColumn(
           modifier = Modifier.weight(1f).fillMaxWidth(),
-          contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-          verticalArrangement = Arrangement.spacedBy(12.dp),
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
     // 1. Live Heartbeat Header & Auto-Refresh Controls
     item {

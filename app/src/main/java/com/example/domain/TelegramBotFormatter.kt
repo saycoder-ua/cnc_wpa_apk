@@ -711,7 +711,7 @@ object TelegramBotFormatter {
         MachineStatus.ALARM -> "🔴"
         MachineStatus.IDLE -> "⚪"
       }
-    val nextStop = PlanningAndMaintenanceEngine.computeNextStop(machine)
+    val nextStop = PlanningAndMaintenanceEngine.computeNextStop(machine, nowMillis)
     val pct = (machine.orderProgressFraction * 100).roundToInt()
     val runStr = FormatUtils.formatDurationHms(machine.currentElapsedRunMillis(nowMillis))
     val cycleStr = FormatUtils.formatCycleTime(machine.cycleTimeSec, lang)

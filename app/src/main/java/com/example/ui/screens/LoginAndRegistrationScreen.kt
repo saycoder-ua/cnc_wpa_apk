@@ -16,10 +16,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
@@ -32,10 +33,15 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Backspace
 import androidx.compose.material.icons.outlined.Badge
+import androidx.compose.material.icons.outlined.CloudDone
+import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.NightsStay
 import androidx.compose.material.icons.outlined.PersonAdd
 import androidx.compose.material.icons.outlined.QrCodeScanner
+import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material.icons.outlined.WbSunny
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
@@ -46,11 +52,13 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,8 +78,12 @@ import com.example.R
 import com.example.data.AppLanguage
 import com.example.data.EmployeeEntity
 import com.example.data.LocalStrings
+import com.example.data.SyncStateKind
+import com.example.data.TimesheetEntryEntity
 import com.example.data.UserRole
 import com.example.data.localizedLabel
+import com.example.domain.ShiftBrigade
+import com.example.domain.ShiftScheduleHelper
 import com.example.ui.components.BarcodeScannerDialog
 import com.example.ui.components.IndustrialCard
 import com.example.ui.components.shareTextContent
@@ -79,6 +91,7 @@ import com.example.ui.theme.LocalCncColors
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.StatusAlarm
 import com.example.ui.theme.StatusPaused
+import com.example.ui.theme.StatusRunning
 
 @Composable
 fun LoginScreen(
@@ -86,11 +99,16 @@ fun LoginScreen(
   language: AppLanguage,
   onSetLanguage: (AppLanguage) -> Unit,
   employees: List<EmployeeEntity>,
+  timesheets: List<TimesheetEntryEntity> = emptyList(),
+  nowMillis: Long = System.currentTimeMillis(),
+  serverUrl: String = "",
+  syncState: SyncStateKind = SyncStateKind.LOCAL,
   lastEmployeeId: String?,
   loginError: String?,
   onClearError: () -> Unit,
   onLogin: (employeeId: String, pin: String) -> Unit,
   onApplyQrPairing: (String) -> Boolean,
+  onSyncNow: () -> Unit = {},
   onRegisterNewEmployee: (
     fullName: String,
     desiredRole: UserRole,
@@ -101,16 +119,35 @@ fun LoginScreen(
 ) {
   val s = LocalStrings.current
   val uk = s.lang == AppLanguage.UK
-  var selectedEmployeeId by remember(employees, lastEmployeeId) {
+  var showAllEmployees by rememberSaveable { mutableStateOf(false) }
+
+  val currentShift = remember(nowMillis / 60_000L, language) {
+    ShiftScheduleHelper.resolveCurrentWorkshopShift(nowMillis, language)
+  }
+  val onShiftList = remember(employees, timesheets, currentShift) {
+    ShiftScheduleHelper.employeesOnShift(employees, timesheets, currentShift)
+  }
+  val allActiveEmployees = remember(employees) { employees.filter { it.isActive } }
+  val displayedEmployees = if (showAllEmployees) allActiveEmployees else onShiftList
+
+  var selectedEmployeeId by remember(displayedEmployees, lastEmployeeId) {
     mutableStateOf(
-      employees.firstOrNull { it.id == lastEmployeeId }?.id
-        ?: employees.firstOrNull()?.id
+      displayedEmployees.firstOrNull { it.id == lastEmployeeId }?.id
+        ?: displayedEmployees.firstOrNull()?.id
         ?: ""
     )
   }
+  LaunchedEffect(displayedEmployees) {
+    if (displayedEmployees.none { it.id == selectedEmployeeId }) {
+      selectedEmployeeId =
+        displayedEmployees.firstOrNull { it.id == lastEmployeeId }?.id
+          ?: displayedEmployees.firstOrNull()?.id
+          ?: ""
+    }
+  }
+
   var pin by remember { mutableStateOf("") }
   var showRegisterDialog by remember { mutableStateOf(false) }
-  var showQrPairingDialog by remember { mutableStateOf(false) }
   var showQrScannerDialog by remember { mutableStateOf(false) }
 
   LaunchedEffect(loginError) {
@@ -130,9 +167,12 @@ fun LoginScreen(
       pendingExportJson = null
     }
 
+  val serverHost = remember(serverUrl) {
+    serverUrl.removePrefix("https://").removePrefix("http://").substringBefore("/").trim()
+  }
+
   Box(
-    modifier =
-      Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
+    modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
     contentAlignment = Alignment.TopCenter,
   ) {
     Column(
@@ -142,15 +182,15 @@ fun LoginScreen(
           .verticalScroll(rememberScrollState())
           .statusBarsPadding()
           .navigationBarsPadding()
-          .padding(horizontal = 16.dp, vertical = 12.dp),
+          .padding(horizontal = 12.dp, vertical = 6.dp),
       horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-      // Hero Banner
+      // Compact Hero Banner with active workshop shift badge
       Box(
         modifier =
           Modifier.fillMaxWidth()
-            .height(148.dp)
-            .clip(RoundedCornerShape(20.dp)),
+            .height(108.dp)
+            .clip(RoundedCornerShape(16.dp)),
       ) {
         Image(
           painter = painterResource(id = R.drawable.cnc_workshop_hero_1798409173383),
@@ -163,133 +203,229 @@ fun LoginScreen(
             Modifier.fillMaxSize()
               .background(
                 Brush.verticalGradient(
-                  listOf(Color.Black.copy(alpha = 0.2f), Color(0xFF0B1017).copy(alpha = 0.88f))
+                  listOf(Color.Black.copy(alpha = 0.25f), Color(0xFF0B1017).copy(alpha = 0.90f))
                 )
               )
         )
-        // Language toggle badge in hero corner
+        // Language toggle badge in hero top-right corner
         Row(
-          modifier = Modifier.align(Alignment.TopEnd).padding(10.dp),
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
+          horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
           AppLanguage.entries.forEach { langOpt ->
             val active = langOpt == language
-            Surface(
-              shape = RoundedCornerShape(99.dp),
-              color = if (active) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.45f),
-              modifier = Modifier.clickable { onSetLanguage(langOpt) }.testTag("login_lang_${langOpt.code}"),
+            Box(
+              modifier =
+                Modifier.minimumInteractiveComponentSize()
+                  .clip(RoundedCornerShape(99.dp))
+                  .background(if (active) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.50f))
+                  .clickable { onSetLanguage(langOpt) }
+                  .padding(horizontal = 10.dp, vertical = 5.dp)
+                  .testTag("login_lang_${langOpt.code}"),
+              contentAlignment = Alignment.Center,
             ) {
               Text(
                 text = langOpt.code.uppercase(),
                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                 color = if (active) MaterialTheme.colorScheme.onPrimary else Color.White,
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
               )
             }
           }
         }
+        // Active shift pill in hero top-left
+        Surface(
+          shape = RoundedCornerShape(99.dp),
+          color =
+            if (currentShift.isNight) Color(0xFF1E293B).copy(alpha = 0.88f)
+            else Color(0xFFF59E0B).copy(alpha = 0.90f),
+          modifier = Modifier.align(Alignment.TopStart).padding(8.dp).testTag("login_shift_badge"),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            Icon(
+              imageVector = if (currentShift.isNight) Icons.Outlined.NightsStay else Icons.Outlined.WbSunny,
+              contentDescription = null,
+              tint = if (currentShift.isNight) Color(0xFF93C5FD) else Color(0xFF111827),
+              modifier = Modifier.size(13.dp),
+            )
+            Text(
+              text = currentShift.bannerLabel(),
+              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+              color = if (currentShift.isNight) Color.White else Color(0xFF111827),
+              maxLines = 1,
+            )
+          }
+        }
         Column(
-          modifier = Modifier.align(Alignment.BottomStart).padding(16.dp),
+          modifier = Modifier.align(Alignment.BottomStart).padding(horizontal = 12.dp, vertical = 10.dp),
         ) {
           Text(
             text = "CNC Plus WPA",
-            style = MaterialTheme.typography.headlineSmall,
+            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
             color = Color.White,
           )
           Text(
-            text = "$workshopName · ${s.loginSubtitle}",
+            text = workshopName,
             style = MaterialTheme.typography.bodySmall,
             color = Color(0xFFCBD5E1),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
           )
         }
       }
 
-      Spacer(Modifier.height(16.dp))
+      Spacer(Modifier.height(8.dp))
 
-      // Employee selector
-      Text(
-        text = s.pickEmployee,
-        style = MaterialTheme.typography.labelLarge,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-      )
-
-      LazyRow(
+      // On-shift header row + subtle "Все" toggle so off-shift Admin is never locked out
+      Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        contentPadding = PaddingValues(vertical = 2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
       ) {
-        items(employees.filter { it.isActive }, key = { it.id }) { emp ->
-          val selected = emp.id == selectedEmployeeId
-          Surface(
-            modifier =
-              Modifier.testTag("employee_pick_${emp.id}")
-                .clip(RoundedCornerShape(14.dp))
-                .clickable {
-                  selectedEmployeeId = emp.id
-                  pin = ""
-                  onClearError()
-                },
-            shape = RoundedCornerShape(14.dp),
-            color =
-              if (selected) MaterialTheme.colorScheme.primaryContainer
-              else MaterialTheme.colorScheme.surfaceContainer,
-            border =
-              BorderStroke(
-                width = if (selected) 1.5.dp else 1.dp,
-                color = if (selected) MaterialTheme.colorScheme.primary else LocalCncColors.current.cardBorder,
-              ),
+        Text(
+          text =
+            if (showAllEmployees) {
+              if (uk) "Усі співробітники (${allActiveEmployees.size})"
+              else "Все сотрудники (${allActiveEmployees.size})"
+            } else {
+              if (uk) "На зміні ${currentShift.shortCode} (${onShiftList.size})"
+              else "На смене ${currentShift.shortCode} (${onShiftList.size})"
+            },
+          style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.weight(1f),
+        )
+        if (allActiveEmployees.size > onShiftList.size || showAllEmployees) {
+          TextButton(
+            onClick = { showAllEmployees = !showAllEmployees },
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+            modifier = Modifier.heightIn(min = 48.dp).testTag("login_shift_filter_toggle"),
           ) {
-            Row(
-              modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-              verticalAlignment = Alignment.CenterVertically,
+            Text(
+              text =
+                if (showAllEmployees) {
+                  if (uk) "Тільки зміна" else "Только смена"
+                } else {
+                  if (uk) "Показати всіх (${allActiveEmployees.size})" else "Показать всех (${allActiveEmployees.size})"
+                },
+              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+              maxLines = 1,
+            )
+          }
+        }
+      }
+
+      if (displayedEmployees.isEmpty()) {
+        IndustrialCard(modifier = Modifier.fillMaxWidth()) {
+          Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            Text(
+              text =
+                if (uk) "На зміні ${currentShift.shortCode} немає призначених працівників"
+                else "На смене ${currentShift.shortCode} нет назначенных сотрудников",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            OutlinedButton(
+              onClick = { showAllEmployees = true },
+              modifier = Modifier.heightIn(min = 48.dp).testTag("login_show_all_empty_btn"),
             ) {
-              Box(
-                modifier =
-                  Modifier.size(34.dp)
-                    .clip(CircleShape)
-                    .background(
-                      if (selected) MaterialTheme.colorScheme.primary
-                      else MaterialTheme.colorScheme.surfaceVariant
-                    ),
-                contentAlignment = Alignment.Center,
+              Text(if (uk) "Показати всіх" else "Показать всех")
+            }
+          }
+        }
+      } else {
+        LazyRow(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          contentPadding = PaddingValues(vertical = 2.dp),
+        ) {
+          items(displayedEmployees, key = { it.id }) { emp ->
+            val selected = emp.id == selectedEmployeeId
+            val resolvedShift = remember(emp, timesheets, currentShift.shiftDateIso) {
+              val dateKey = if (currentShift.isNight) currentShift.shiftDateIso else currentShift.todayIso
+              ShiftScheduleHelper.resolveEmployeeShift(emp, timesheets, dateKey).shiftLabel
+                .ifBlank { ShiftBrigade.fromCode(emp.shiftType).shortCode }
+            }
+            Surface(
+              modifier =
+                Modifier.testTag("employee_pick_${emp.id}")
+                  .clip(RoundedCornerShape(12.dp))
+                  .clickable {
+                    selectedEmployeeId = emp.id
+                    pin = ""
+                    onClearError()
+                  },
+              shape = RoundedCornerShape(12.dp),
+              color =
+                if (selected) MaterialTheme.colorScheme.primaryContainer
+                else MaterialTheme.colorScheme.surfaceContainer,
+              border =
+                BorderStroke(
+                  width = if (selected) 1.5.dp else 1.dp,
+                  color = if (selected) MaterialTheme.colorScheme.primary else LocalCncColors.current.cardBorder,
+                ),
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
               ) {
-                Icon(
-                  imageVector = Icons.Outlined.Badge,
-                  contentDescription = null,
-                  tint =
-                    if (selected) MaterialTheme.colorScheme.onPrimary
-                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                  modifier = Modifier.size(18.dp),
-                )
-              }
-              Spacer(Modifier.width(10.dp))
-              Column {
-                Text(
-                  text = emp.fullName,
-                  style = MaterialTheme.typography.titleSmall,
-                  color =
-                    if (selected) MaterialTheme.colorScheme.onPrimaryContainer
-                    else MaterialTheme.colorScheme.onSurface,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                  text = emp.roleEnum.localizedLabel(s.lang),
-                  style = MaterialTheme.typography.labelSmall,
-                  color =
-                    if (selected) MaterialTheme.colorScheme.primary
-                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Box(
+                  modifier =
+                    Modifier.size(30.dp)
+                      .clip(CircleShape)
+                      .background(
+                        if (selected) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.surfaceVariant
+                      ),
+                  contentAlignment = Alignment.Center,
+                ) {
+                  Icon(
+                    imageVector = Icons.Outlined.Badge,
+                    contentDescription = null,
+                    tint =
+                      if (selected) MaterialTheme.colorScheme.onPrimary
+                      else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp),
+                  )
+                }
+                Spacer(Modifier.width(8.dp))
+                Column {
+                  Text(
+                    text = emp.fullName,
+                    style = MaterialTheme.typography.titleSmall,
+                    color =
+                      if (selected) MaterialTheme.colorScheme.onPrimaryContainer
+                      else MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                  Text(
+                    text = "${emp.roleEnum.localizedLabel(s.lang)} · $resolvedShift",
+                    style = MaterialTheme.typography.labelSmall,
+                    color =
+                      if (selected) MaterialTheme.colorScheme.primary
+                      else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                  )
+                }
               }
             }
           }
         }
       }
 
-      Spacer(Modifier.height(16.dp))
+      Spacer(Modifier.height(8.dp))
 
-      // PIN indicator dots
+      // PIN keypad card (tighter vertical rhythm so everything fits cleanly above bottom edge)
       IndustrialCard {
         Column(
           modifier = Modifier.fillMaxWidth(),
@@ -300,21 +436,21 @@ fun LoginScreen(
               imageVector = Icons.Outlined.Lock,
               contentDescription = null,
               tint = MaterialTheme.colorScheme.primary,
-              modifier = Modifier.size(16.dp),
+              modifier = Modifier.size(15.dp),
             )
             Text(
               text = s.enterPin,
-              style = MaterialTheme.typography.labelLarge,
+              style = MaterialTheme.typography.labelMedium,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
           }
-          Spacer(Modifier.height(12.dp))
+          Spacer(Modifier.height(8.dp))
           Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             repeat(4) { idx ->
               val filled = idx < pin.length
               Box(
                 modifier =
-                  Modifier.size(18.dp)
+                  Modifier.size(16.dp)
                     .clip(CircleShape)
                     .background(
                       if (filled) MaterialTheme.colorScheme.primary
@@ -324,16 +460,16 @@ fun LoginScreen(
             }
           }
           if (loginError != null) {
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(6.dp))
             Text(
               text = loginError,
               style = MaterialTheme.typography.bodySmall,
               color = StatusAlarm,
             )
           }
-          Spacer(Modifier.height(16.dp))
+          Spacer(Modifier.height(10.dp))
 
-          // Tactile numeric keypad (min 56dp height per key for gloved taps)
+          // Tactile numeric keypad (52dp height per key — comfortably above 48dp min for gloved taps)
           val rows =
             listOf(
               listOf("1", "2", "3"),
@@ -341,19 +477,19 @@ fun LoginScreen(
               listOf("7", "8", "9"),
               listOf("C", "0", "BACK"),
             )
-          Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
             rows.forEach { row ->
               Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
               ) {
                 row.forEach { key ->
                   Surface(
                     modifier =
                       Modifier.weight(1f)
-                        .height(58.dp)
+                        .height(52.dp)
                         .testTag("pin_key_$key")
-                        .clip(RoundedCornerShape(14.dp))
+                        .clip(RoundedCornerShape(12.dp))
                         .clickable {
                           onClearError()
                           when (key) {
@@ -369,21 +505,21 @@ fun LoginScreen(
                             }
                           }
                         },
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(12.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant,
                   ) {
                     Box(contentAlignment = Alignment.Center) {
                       if (key == "BACK") {
                         Icon(
                           imageVector = Icons.AutoMirrored.Filled.Backspace,
-                          contentDescription = "Удалить",
+                          contentDescription = if (uk) "Видалити" else "Удалить",
                           tint = MaterialTheme.colorScheme.onSurface,
                         )
                       } else {
                         Text(
                           text = key,
                           fontFamily = MonoFontFamily,
-                          fontSize = 22.sp,
+                          fontSize = 21.sp,
                           fontWeight = FontWeight.SemiBold,
                           color = if (key == "C") StatusPaused else MaterialTheme.colorScheme.onSurface,
                         )
@@ -397,36 +533,94 @@ fun LoginScreen(
         }
       }
 
-      Spacer(Modifier.height(14.dp))
-
-      OutlinedButton(
-        onClick = { showRegisterDialog = true },
-        modifier = Modifier.fillMaxWidth().height(50.dp).testTag("new_employee_button"),
-        shape = RoundedCornerShape(14.dp),
-      ) {
-        Icon(Icons.Outlined.PersonAdd, contentDescription = null, modifier = Modifier.size(18.dp))
-        Spacer(Modifier.width(8.dp))
-        Text(s.newEmployeeBtn)
-      }
-
       Spacer(Modifier.height(8.dp))
 
+      // Live QR sync status strip
+      val statusTint =
+        when (syncState) {
+          SyncStateKind.SYNCED -> StatusRunning
+          SyncStateKind.SYNCING -> MaterialTheme.colorScheme.primary
+          SyncStateKind.OFFLINE_ERROR -> StatusAlarm
+          SyncStateKind.LOCAL -> MaterialTheme.colorScheme.onSurfaceVariant
+        }
+      val statusIcon =
+        when (syncState) {
+          SyncStateKind.SYNCED -> Icons.Outlined.CloudDone
+          SyncStateKind.SYNCING -> Icons.Outlined.Sync
+          SyncStateKind.OFFLINE_ERROR -> Icons.Outlined.CloudOff
+          SyncStateKind.LOCAL -> Icons.Outlined.QrCodeScanner
+        }
+      val statusText =
+        when {
+          serverHost.isBlank() ->
+            if (uk) "Локальний режим · відскануйте QR сервера"
+            else "Локальный режим · отсканируйте QR сервера"
+          syncState == SyncStateKind.SYNCING ->
+            if (uk) "Синхронізація з $serverHost…" else "Синхронизация с $serverHost…"
+          syncState == SyncStateKind.SYNCED ->
+            if (uk) "Підключено до $serverHost" else "Подключено к $serverHost"
+          syncState == SyncStateKind.OFFLINE_ERROR ->
+            if (uk) "Немає зв'язку з $serverHost" else "Нет связи с $serverHost"
+          else -> serverHost
+        }
+      Surface(
+        color = statusTint.copy(alpha = 0.12f),
+        shape = RoundedCornerShape(10.dp),
+        modifier =
+          Modifier.fillMaxWidth()
+            .then(
+              if (serverHost.isNotBlank()) Modifier.clickable { onSyncNow() }
+              else Modifier
+            )
+            .testTag("login_server_status"),
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          Icon(statusIcon, contentDescription = null, tint = statusTint, modifier = Modifier.size(16.dp))
+          Text(
+            text = statusText,
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+            color = statusTint,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+          )
+          if (serverHost.isNotBlank()) {
+            Text(
+              text = if (uk) "Оновити" else "Обновить",
+              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+              color = statusTint,
+            )
+          }
+        }
+      }
+
+      Spacer(Modifier.height(6.dp))
+
+      // Primary actions: QR server scan (full flow) & New employee request (no paste-link button)
       Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Button(
           onClick = { showQrScannerDialog = true },
-          modifier = Modifier.weight(1.2f).height(50.dp).testTag("login_qr_scan_button"),
-          shape = RoundedCornerShape(14.dp),
+          modifier = Modifier.weight(1.25f).height(48.dp).testTag("login_qr_scan_button"),
+          shape = RoundedCornerShape(12.dp),
+          contentPadding = PaddingValues(horizontal = 10.dp),
         ) {
           Icon(Icons.Outlined.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
           Spacer(Modifier.width(6.dp))
-          Text(if (uk) "Скан QR сервера" else "Скан QR сервера", maxLines = 1)
+          Text(if (uk) "Скан QR сервера" else "Скан QR сервера", maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         OutlinedButton(
-          onClick = { showQrPairingDialog = true },
-          modifier = Modifier.weight(0.8f).height(50.dp).testTag("login_qr_pair_button"),
-          shape = RoundedCornerShape(14.dp),
+          onClick = { showRegisterDialog = true },
+          modifier = Modifier.weight(0.75f).height(48.dp).testTag("new_employee_button"),
+          shape = RoundedCornerShape(12.dp),
+          contentPadding = PaddingValues(horizontal = 8.dp),
         ) {
-          Text(if (uk) "Вставити лінк" else "Вставить линк", maxLines = 1)
+          Icon(Icons.Outlined.PersonAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+          Spacer(Modifier.width(4.dp))
+          Text(if (uk) "Новий" else "Новый", maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
       }
     }
@@ -435,56 +629,15 @@ fun LoginScreen(
   if (showQrScannerDialog) {
     BackHandler { showQrScannerDialog = false }
     BarcodeScannerDialog(
-      title = if (uk) "Сканування QR сервера" else "Сканирование QR сервера",
+      title = if (uk) "Синхронізація по QR" else "Синхронизация по QR",
       hint =
-        if (uk) "Наведіть камеру на QR-код у налаштуваннях адміністратора"
-        else "Наведите камеру на QR-код в настройках администратора",
+        if (uk) "Наведіть камеру на QR-код сервера у налаштуваннях адміністратора — підключення і синхронізація запускаються автоматично"
+        else "Наведите камеру на QR-код сервера в настройках администратора — подключение и синхронизация запустятся автоматически",
       onDismiss = { showQrScannerDialog = false },
       onCodeScanned = { code ->
         showQrScannerDialog = false
         onApplyQrPairing(code)
       },
-    )
-  }
-
-  if (showQrPairingDialog) {
-    BackHandler { showQrPairingDialog = false }
-    var rawLink by remember { mutableStateOf("") }
-    AlertDialog(
-      onDismissRequest = { showQrPairingDialog = false },
-      title = { Text(if (uk) "Швидка прив'язка сервера" else "Быстрая привязка сервера") },
-      text = {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-          Text(
-            text =
-              if (uk) "Вставте посилання cncwpa://pair?... або HTTPS/LAN адресу сервера. PIN-коди ніколи не передаються в QR."
-              else "Вставьте ссылку cncwpa://pair?... или HTTPS/LAN адрес сервера. PIN-коды никогда не передаются в QR.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
-          OutlinedTextField(
-            value = rawLink,
-            onValueChange = { rawLink = it },
-            label = { Text("cncwpa://pair?server=...") },
-            modifier = Modifier.fillMaxWidth().testTag("qr_pair_input"),
-            maxLines = 3,
-          )
-        }
-      },
-      confirmButton = {
-        Button(
-          onClick = {
-            if (onApplyQrPairing(rawLink)) {
-              showQrPairingDialog = false
-            }
-          },
-          enabled = rawLink.isNotBlank(),
-          modifier = Modifier.testTag("qr_pair_apply_btn"),
-        ) {
-          Text(if (uk) "Підключити" else "Подключить")
-        }
-      },
-      dismissButton = { TextButton(onClick = { showQrPairingDialog = false }) { Text(s.cancel) } },
     )
   }
 

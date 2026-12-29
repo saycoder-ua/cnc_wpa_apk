@@ -401,6 +401,12 @@ object TelegramBotClient {
       if (!photoFile.exists() || photoFile.length() == 0L) {
         return@withContext sendMessage(cleanToken, cleanChatId, caption, htmlMode = htmlMode)
       }
+      val mimeType =
+        when (photoFile.extension.lowercase()) {
+          "png" -> "image/png"
+          "webp" -> "image/webp"
+          else -> "image/jpeg"
+        }
       val bodyBuilder =
         MultipartBody.Builder()
           .setType(MultipartBody.FORM)
@@ -409,7 +415,7 @@ object TelegramBotClient {
           .addFormDataPart(
             "photo",
             photoFile.name,
-            photoFile.asRequestBody("image/jpeg".toMediaType()),
+            photoFile.asRequestBody(mimeType.toMediaType()),
           )
       if (htmlMode) {
         bodyBuilder.addFormDataPart("parse_mode", "HTML")

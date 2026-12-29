@@ -269,6 +269,106 @@ abstract class CncDatabase : RoomDatabase() {
  * (Admin PIN 0000 flagged mustChangePin = true, demo operators 1111/2222).
  */
 object WorkshopSeeder {
+  private fun newSeedEmployee(
+    id: String,
+    fullName: String,
+    role: UserRole,
+    pin: String,
+    hourlyRate: Double,
+    brigade: com.example.domain.ShiftBrigade,
+    assignedMachineIds: String = "",
+    mustChangePin: Boolean = false,
+    now: Long,
+  ): EmployeeEntity =
+    EmployeeEntity(
+      id = id,
+      fullName = fullName,
+      role = role.name,
+      pinHash = PinSecurity.hashPin(pin),
+      hourlyRate = hourlyRate,
+      shiftType = brigade.code,
+      telegramId = "",
+      assignedMachineIds = assignedMachineIds,
+      isActive = true,
+      mustChangePin = mustChangePin,
+      accessKeyHash = PinSecurity.hashToken(PinSecurity.generateAccessKeyToken()),
+      updatedAt = now,
+    )
+
+  /**
+   * 4 rotating brigades (Day 12h → Night 12h → Recovery → Off):
+   *   each brigade has 2 operators, 1 QC inspector (ОТК), 1 setter (Наладчик).
+   * 5th shift (SHIFT_5_2, 08:00–17:00 Mon–Fri): Admin, Storekeeper, Accountant.
+   */
+  private fun buildFourBrigadeRoster(now: Long): List<EmployeeEntity> =
+    listOf(
+      // Brigade 1 (Смена 1)
+      newSeedEmployee("emp-op-1", "Ковалёв Андрей", UserRole.OPERATOR, "1111", 680.0, com.example.domain.ShiftBrigade.BRIGADE_1, "m-01,m-02,m-03", now = now),
+      newSeedEmployee("emp-b1-op2", "Петренко Максим", UserRole.OPERATOR, "1112", 670.0, com.example.domain.ShiftBrigade.BRIGADE_1, "m-04,m-05,m-06", now = now),
+      newSeedEmployee("emp-qc-1", "Бондаренко Ольга", UserRole.QC_INSPECTOR, "4444", 740.0, com.example.domain.ShiftBrigade.BRIGADE_1, now = now),
+      newSeedEmployee("emp-b1-set", "Лисенко Игорь", UserRole.SETTER, "1114", 820.0, com.example.domain.ShiftBrigade.BRIGADE_1, "m-01,m-02,m-03,m-04,m-05,m-06", now = now),
+      // Brigade 2 (Смена 2)
+      newSeedEmployee("emp-op-2", "Морозова Елена", UserRole.OPERATOR, "2222", 710.0, com.example.domain.ShiftBrigade.BRIGADE_2, "m-01,m-02,m-03", now = now),
+      newSeedEmployee("emp-b2-op2", "Ткаченко Олег", UserRole.OPERATOR, "2221", 675.0, com.example.domain.ShiftBrigade.BRIGADE_2, "m-04,m-05,m-06", now = now),
+      newSeedEmployee("emp-b2-qc", "Савченко Анна", UserRole.QC_INSPECTOR, "2223", 735.0, com.example.domain.ShiftBrigade.BRIGADE_2, now = now),
+      newSeedEmployee("emp-b2-set", "Гриценко Виктор", UserRole.SETTER, "2224", 820.0, com.example.domain.ShiftBrigade.BRIGADE_2, "m-01,m-02,m-03,m-04,m-05,m-06", now = now),
+      // Brigade 3 (Смена 3)
+      newSeedEmployee("emp-b3-op1", "Шевченко Денис", UserRole.OPERATOR, "3331", 685.0, com.example.domain.ShiftBrigade.BRIGADE_3, "m-01,m-02,m-03", now = now),
+      newSeedEmployee("emp-b3-op2", "Полищук Наталия", UserRole.OPERATOR, "3332", 680.0, com.example.domain.ShiftBrigade.BRIGADE_3, "m-04,m-05,m-06", now = now),
+      newSeedEmployee("emp-b3-qc", "Захаренко Марина", UserRole.QC_INSPECTOR, "3334", 740.0, com.example.domain.ShiftBrigade.BRIGADE_3, now = now),
+      newSeedEmployee("emp-b3-set", "Мельничук Тарас", UserRole.SETTER, "3335", 820.0, com.example.domain.ShiftBrigade.BRIGADE_3, "m-01,m-02,m-03,m-04,m-05,m-06", now = now),
+      // Brigade 4 (Смена 4)
+      newSeedEmployee("emp-b4-op1", "Романюк Алексей", UserRole.OPERATOR, "4441", 690.0, com.example.domain.ShiftBrigade.BRIGADE_4, "m-01,m-02,m-03", now = now),
+      newSeedEmployee("emp-b4-op2", "Гончар Татьяна", UserRole.OPERATOR, "4442", 675.0, com.example.domain.ShiftBrigade.BRIGADE_4, "m-04,m-05,m-06", now = now),
+      newSeedEmployee("emp-b4-qc", "Марченко Юлия", UserRole.QC_INSPECTOR, "4443", 735.0, com.example.domain.ShiftBrigade.BRIGADE_4, now = now),
+      newSeedEmployee("emp-b4-set", "Василенко Роман", UserRole.SETTER, "4445", 820.0, com.example.domain.ShiftBrigade.BRIGADE_4, "m-01,m-02,m-03,m-04,m-05,m-06", now = now),
+      // Shift 5 (5/2, 08:00–17:00 Mon–Fri)
+      newSeedEmployee("emp-admin", "Соколов Дмитрий", UserRole.ADMIN, "0000", 950.0, com.example.domain.ShiftBrigade.SHIFT_5_2, mustChangePin = true, now = now),
+      newSeedEmployee("emp-store-1", "Мельник Сергей", UserRole.STOREKEEPER, "5555", 650.0, com.example.domain.ShiftBrigade.SHIFT_5_2, now = now),
+      newSeedEmployee("emp-acc-1", "Волкова Ирина", UserRole.ACCOUNTANT, "3333", 780.0, com.example.domain.ShiftBrigade.SHIFT_5_2, now = now),
+    )
+
+  /**
+   * One-time upgrade for existing installations: migrates legacy shift codes on seeded
+   * staff to the 4-brigade cycle + 5th 5/2 shift and inserts missing shift workers.
+   */
+  suspend fun ensureFourBrigadeRoster(db: CncDatabase) {
+    val existing = db.employeeDao().getAll()
+    if (existing.isEmpty()) return
+    val now = System.currentTimeMillis()
+    val existingById = existing.associateBy { it.id }
+    val legacyToBrigade =
+      mapOf(
+        "emp-op-1" to com.example.domain.ShiftBrigade.BRIGADE_1.code,
+        "emp-qc-1" to com.example.domain.ShiftBrigade.BRIGADE_1.code,
+        "emp-op-2" to com.example.domain.ShiftBrigade.BRIGADE_2.code,
+        "emp-admin" to com.example.domain.ShiftBrigade.SHIFT_5_2.code,
+        "emp-store-1" to com.example.domain.ShiftBrigade.SHIFT_5_2.code,
+        "emp-acc-1" to com.example.domain.ShiftBrigade.SHIFT_5_2.code,
+      )
+    val legacyCodes = setOf("SHIFT_12_DAY", "SHIFT_12_NIGHT", "SHIFT_12H", "2/2")
+    val updates = mutableListOf<EmployeeEntity>()
+    legacyToBrigade.forEach { (id, targetCode) ->
+      val emp = existingById[id] ?: return@forEach
+      val shouldMigrate =
+        emp.shiftType in legacyCodes || (id == "emp-qc-1" && emp.shiftType == "SHIFT_5_2")
+      if (shouldMigrate && emp.shiftType != targetCode) {
+        val patchedMachines =
+          if (id == "emp-op-2" && emp.assignedMachineIds == "m-04,m-05,m-06") "m-01,m-02,m-03"
+          else emp.assignedMachineIds
+        updates += emp.copy(shiftType = targetCode, assignedMachineIds = patchedMachines, updatedAt = now)
+      }
+    }
+    buildFourBrigadeRoster(now).forEach { candidate ->
+      if (!existingById.containsKey(candidate.id)) {
+        updates += candidate
+      }
+    }
+    if (updates.isNotEmpty()) {
+      db.employeeDao().upsertAll(updates)
+    }
+  }
+
   suspend fun seedIfEmpty(db: CncDatabase, deviceId: String) {
     if (db.employeeDao().getAll().isNotEmpty()) return
 
@@ -278,96 +378,8 @@ object WorkshopSeeder {
     val op1Id = "emp-op-1"
     val op2Id = "emp-op-2"
     val accId = "emp-acc-1"
-    val qcId = "emp-qc-1"
-    val storeId = "emp-store-1"
 
-    val employees =
-      listOf(
-        EmployeeEntity(
-          id = adminId,
-          fullName = "Соколов Дмитрий",
-          role = UserRole.ADMIN.name,
-          pinHash = PinSecurity.hashPin("0000"),
-          hourlyRate = 950.0,
-          shiftType = "SHIFT_5_2",
-          telegramId = "",
-          assignedMachineIds = "",
-          isActive = true,
-          mustChangePin = true, // Matches spec: factory PIN 0000 must be changed
-          accessKeyHash = PinSecurity.hashToken(PinSecurity.generateAccessKeyToken()),
-          updatedAt = now,
-        ),
-        EmployeeEntity(
-          id = op1Id,
-          fullName = "Ковалёв Андрей",
-          role = UserRole.OPERATOR.name,
-          pinHash = PinSecurity.hashPin("1111"),
-          hourlyRate = 680.0,
-          shiftType = "SHIFT_12_DAY",
-          telegramId = "",
-          assignedMachineIds = "m-01,m-02,m-03",
-          isActive = true,
-          mustChangePin = false,
-          accessKeyHash = PinSecurity.hashToken(PinSecurity.generateAccessKeyToken()),
-          updatedAt = now,
-        ),
-        EmployeeEntity(
-          id = op2Id,
-          fullName = "Морозова Елена",
-          role = UserRole.OPERATOR.name,
-          pinHash = PinSecurity.hashPin("2222"),
-          hourlyRate = 710.0,
-          shiftType = "SHIFT_12_NIGHT",
-          telegramId = "",
-          assignedMachineIds = "m-04,m-05,m-06",
-          isActive = true,
-          mustChangePin = false,
-          accessKeyHash = PinSecurity.hashToken(PinSecurity.generateAccessKeyToken()),
-          updatedAt = now,
-        ),
-        EmployeeEntity(
-          id = qcId,
-          fullName = "Бондаренко Ольга",
-          role = UserRole.QC_INSPECTOR.name,
-          pinHash = PinSecurity.hashPin("4444"),
-          hourlyRate = 740.0,
-          shiftType = "SHIFT_5_2",
-          telegramId = "",
-          assignedMachineIds = "",
-          isActive = true,
-          mustChangePin = false,
-          accessKeyHash = PinSecurity.hashToken(PinSecurity.generateAccessKeyToken()),
-          updatedAt = now,
-        ),
-        EmployeeEntity(
-          id = storeId,
-          fullName = "Мельник Сергей",
-          role = UserRole.STOREKEEPER.name,
-          pinHash = PinSecurity.hashPin("5555"),
-          hourlyRate = 650.0,
-          shiftType = "SHIFT_5_2",
-          telegramId = "",
-          assignedMachineIds = "",
-          isActive = true,
-          mustChangePin = false,
-          accessKeyHash = PinSecurity.hashToken(PinSecurity.generateAccessKeyToken()),
-          updatedAt = now,
-        ),
-        EmployeeEntity(
-          id = accId,
-          fullName = "Волкова Ирина",
-          role = UserRole.ACCOUNTANT.name,
-          pinHash = PinSecurity.hashPin("3333"),
-          hourlyRate = 780.0,
-          shiftType = "SHIFT_5_2",
-          telegramId = "",
-          assignedMachineIds = "",
-          isActive = true,
-          mustChangePin = false,
-          accessKeyHash = PinSecurity.hashToken(PinSecurity.generateAccessKeyToken()),
-          updatedAt = now,
-        ),
-      )
+    val employees = buildFourBrigadeRoster(now)
 
     val shiftTemplates =
       listOf(

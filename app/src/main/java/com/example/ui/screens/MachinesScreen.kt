@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -279,6 +280,7 @@ fun MachinesScreen(
   val empMap = remember(employees) { employees.associateBy { it.id } }
 
   Scaffold(
+    contentWindowInsets = WindowInsets(0, 0, 0, 0),
     floatingActionButton = {
       if (currentUser.roleEnum == UserRole.ADMIN) {
         FloatingActionButton(
@@ -306,7 +308,7 @@ fun MachinesScreen(
     Column(modifier = Modifier.fillMaxSize().padding(innerPad)) {
       if (filterWorkshops.size > 1) {
         LazyRow(
-          contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp),
+          contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 2.dp),
           horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
           item {
@@ -329,8 +331,8 @@ fun MachinesScreen(
       }
 
       LazyRow(
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
       ) {
         items(MachineFilter.entries) { filter ->
           FilterChip(
@@ -344,8 +346,8 @@ fun MachinesScreen(
 
       LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 88.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 72.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
       ) {
         items(filtered, key = { it.id }) { m ->
           val controllable = canControl(m)
@@ -746,7 +748,7 @@ private fun MachineDetailCard(
   val statusColor = machineStatusColor(machine.statusEnum)
   val statusBg = machineStatusBg(machine.statusEnum)
   val elapsed = machine.currentElapsedRunMillis(nowMillis)
-  val nextStop = remember(machine) { PlanningAndMaintenanceEngine.computeNextStop(machine) }
+  val nextStop = remember(machine, nowMillis / 1000L) { PlanningAndMaintenanceEngine.computeNextStop(machine, nowMillis) }
   val queuedOrdersCount = machineOrders.count { it.status == "QUEUED" }
   val etaSummary = remember(machine, machineOrders, nowMillis / 15_000L) {
     PlanningAndMaintenanceEngine.computeOrderEta(machine, machineOrders, nowMillis)
@@ -894,7 +896,40 @@ private fun MachineDetailCard(
       }
     }
 
-    Spacer(Modifier.height(10.dp))
+    Spacer(Modifier.height(8.dp))
+
+    // 2.5 Always-visible Bar Stock Consumption Gauge + Quick Bar Replacement Button
+    if (machine.barStockEnabled) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        BarStockGauge(
+          remainingMm = machine.barRemainingMm,
+          totalMm = machine.barLengthMm,
+          partsLeft = machine.barPartsRemaining,
+          modifier = Modifier.weight(1f),
+        )
+        if (controllable) {
+          OutlinedButton(
+            onClick = onReloadBar,
+            shape = RoundedCornerShape(10.dp),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+            modifier = Modifier.heightIn(min = 48.dp).testTag("reload_bar_btn_${machine.id}"),
+          ) {
+            Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(
+              text = "${s.barReloadPrefix}${machine.barTotalCount + 1}",
+              style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+              maxLines = 1,
+            )
+          }
+        }
+      }
+      Spacer(Modifier.height(8.dp))
+    }
 
     // 3. ONLY TWO Primary Shop-Floor Buttons on Collapsed View: Простой (Downtime) & SOS
     Row(
@@ -1208,38 +1243,19 @@ private fun MachineDetailCard(
           }
         }
 
-        // Bar Stock section with Auto-Pause
-        if (machine.barStockEnabled) {
-          Spacer(Modifier.height(10.dp))
-          BarStockGauge(
-            remainingMm = machine.barRemainingMm,
-            totalMm = machine.barLengthMm,
-            partsLeft = machine.barPartsRemaining,
-          )
-          if (controllable) {
-            Spacer(Modifier.height(6.dp))
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.SpaceBetween,
-              verticalAlignment = Alignment.CenterVertically,
-            ) {
-              Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(s.autoPauseBar, style = MaterialTheme.typography.bodySmall)
-                Spacer(Modifier.width(8.dp))
-                Switch(
-                  checked = machine.autoPauseOnLowBar,
-                  onCheckedChange = onToggleAutoPause,
-                )
-              }
-              TextButton(
-                onClick = onReloadBar,
-                modifier = Modifier.heightIn(min = 48.dp).testTag("reload_bar_btn_${machine.id}"),
-              ) {
-                Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("${s.barReloadPrefix}${machine.barTotalCount + 1}")
-              }
-            }
+        // Auto-Pause setting for bar stock (gauge & reload button are always visible on card)
+        if (machine.barStockEnabled && controllable) {
+          Spacer(Modifier.height(8.dp))
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text(s.autoPauseBar, style = MaterialTheme.typography.bodySmall)
+            Switch(
+              checked = machine.autoPauseOnLowBar,
+              onCheckedChange = onToggleAutoPause,
+            )
           }
         }
 

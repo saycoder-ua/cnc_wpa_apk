@@ -92,6 +92,87 @@ object PayrollCalculator {
       totalPay = total,
     )
   }
+
+  /**
+   * Aggregates monthly payroll accruals grouped by [ShiftBrigade], separating
+   * operators ([UserRole.OPERATOR]), setters ([UserRole.SETTER]), and other roles.
+   */
+  fun calculateByBrigade(
+    employees: List<EmployeeEntity>,
+    entries: List<TimesheetEntryEntity>,
+    monthPrefix: String,
+    config: WorkshopConfig,
+  ): List<BrigadePayrollBreakdown> {
+    val entriesByEmp =
+      entries
+        .filter { it.dateIso.startsWith(monthPrefix) }
+        .groupBy { it.employeeId }
+
+    return ShiftBrigade.entries.map { brigade ->
+      val brigadeEmployees = employees.filter { ShiftBrigade.fromCode(it.shiftType) == brigade }
+      var operatorPay = 0.0
+      var setterPay = 0.0
+      var otherPay = 0.0
+      var operatorHours = 0.0
+      var setterHours = 0.0
+      var totalHours = 0.0
+      var operatorCount = 0
+      var setterCount = 0
+      var shiftCount = 0
+
+      for (emp in brigadeEmployees) {
+        val empEntries = entriesByEmp[emp.id].orEmpty()
+        val summary = calculateMonthly(emp, empEntries, config)
+        totalHours += summary.totalHours
+        shiftCount += summary.shiftsCount
+        when (emp.roleEnum) {
+          UserRole.OPERATOR -> {
+            operatorCount++
+            operatorPay += summary.totalPay
+            operatorHours += summary.totalHours
+          }
+          UserRole.SETTER -> {
+            setterCount++
+            setterPay += summary.totalPay
+            setterHours += summary.totalHours
+          }
+          else -> {
+            otherPay += summary.totalPay
+          }
+        }
+      }
+
+      BrigadePayrollBreakdown(
+        brigade = brigade,
+        operatorPay = operatorPay,
+        setterPay = setterPay,
+        otherPay = otherPay,
+        totalPay = operatorPay + setterPay + otherPay,
+        operatorHours = operatorHours,
+        setterHours = setterHours,
+        totalHours = totalHours,
+        operatorCount = operatorCount,
+        setterCount = setterCount,
+        shiftCount = shiftCount,
+      )
+    }
+  }
+}
+
+data class BrigadePayrollBreakdown(
+  val brigade: ShiftBrigade,
+  val operatorPay: Double,
+  val setterPay: Double,
+  val otherPay: Double,
+  val totalPay: Double,
+  val operatorHours: Double,
+  val setterHours: Double,
+  val totalHours: Double,
+  val operatorCount: Int,
+  val setterCount: Int,
+  val shiftCount: Int,
+) {
+  val operatorAndSetterPay: Double get() = operatorPay + setterPay
 }
 
 object CsvExporter {
@@ -591,7 +672,7 @@ object BackupJsonCodec {
       role = o.optString("role", "OPERATOR"),
       pinHash = o.optString("pinHash"),
       hourlyRate = o.optDouble("hourlyRate", 0.0),
-      shiftType = o.optString("shiftType", "SHIFT_12H"),
+      shiftType = o.optString("shiftType", "BRIGADE_1"),
       telegramId = o.optString("telegramId"),
       assignedMachineIds = o.optString("assignedMachineIds"),
       isActive = o.optBoolean("isActive", true),

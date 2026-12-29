@@ -29,9 +29,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -55,10 +56,12 @@ import androidx.compose.material.icons.outlined.FactCheck
 import androidx.compose.material.icons.outlined.Inventory2
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.MenuBook
+import androidx.compose.material.icons.outlined.NightsStay
 import androidx.compose.material.icons.outlined.PrecisionManufacturing
 import androidx.compose.material.icons.outlined.ReportProblem
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material.icons.outlined.WbSunny
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -74,8 +77,6 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -107,6 +108,7 @@ import com.example.data.SyncStateKind
 import com.example.data.UserRole
 import com.example.data.localizedLabel
 import com.example.data.stringsFor
+import com.example.domain.ShiftScheduleHelper
 import com.example.ui.WorkshopViewModel
 import com.example.ui.screens.AdminDashboardScreen
 import com.example.ui.screens.FloorScreen
@@ -203,17 +205,25 @@ private fun CncAppRoot(vm: WorkshopViewModel) {
 
   val user = currentUser
   if (user == null) {
-    Scaffold(snackbarHost = { SnackbarHost(snackbarHostState) }) { _ ->
+    Scaffold(
+      contentWindowInsets = WindowInsets(0, 0, 0, 0),
+      snackbarHost = { SnackbarHost(snackbarHostState) },
+    ) { _ ->
       LoginScreen(
         workshopName = config.workshopName,
         language = config.language,
         onSetLanguage = vm::setLanguage,
         employees = employees,
+        timesheets = timesheets,
+        nowMillis = nowMillis,
+        serverUrl = config.serverUrl,
+        syncState = syncState,
         lastEmployeeId = lastEmployeeId,
         loginError = loginError,
         onClearError = vm::clearLoginError,
         onLogin = vm::loginWithPin,
         onApplyQrPairing = vm::applyQrPairing,
+        onSyncNow = { vm.syncNow(silent = false) },
         onRegisterNewEmployee = vm::createRegistrationRequest,
       )
     }
@@ -278,85 +288,130 @@ private fun CncAppRoot(vm: WorkshopViewModel) {
       SyncStateKind.LOCAL -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
+  val currentWorkshopShift = remember(nowMillis / 60_000L, config.language) {
+    ShiftScheduleHelper.resolveCurrentWorkshopShift(nowMillis, config.language)
+  }
+
   BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
     val useRail = maxWidth >= 600.dp
 
     Scaffold(
-      contentWindowInsets = WindowInsets.safeDrawing,
+      contentWindowInsets = WindowInsets(0, 0, 0, 0),
       snackbarHost = { SnackbarHost(snackbarHostState) },
       topBar = {
-        TopAppBar(
-          title = {
-            Column {
-              Text(
-                text =
-                  if (currentTab == AppTab.QUALITY) {
-                    if (s.lang == AppLanguage.UK) "ОТК та заміри" else "ОТК и замеры"
-                  } else {
-                    currentTab.localizedLabel(s)
-                  },
-                style = MaterialTheme.typography.titleLarge,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
-              Text(
-                text = "${user.fullName} · ${user.roleEnum.localizedLabel(s.lang)}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
-            }
-          },
-          colors =
-            TopAppBarDefaults.topAppBarColors(
-              containerColor = MaterialTheme.colorScheme.surface,
-              titleContentColor = MaterialTheme.colorScheme.onSurface,
-            ),
-          actions = {
-            IconButton(
-              onClick = { showSyncQueueDialog = true },
-              modifier = Modifier.testTag("topbar_sync_button"),
+        Surface(
+          color = MaterialTheme.colorScheme.surface,
+          tonalElevation = 1.dp,
+          modifier = Modifier.fillMaxWidth().statusBarsPadding(),
+        ) {
+          Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+              modifier =
+                Modifier.fillMaxWidth()
+                  .heightIn(min = 48.dp)
+                  .padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+              verticalAlignment = Alignment.CenterVertically,
             ) {
-              if (pendingSyncSummary.total > 0) {
-                BadgedBox(
-                  badge = {
-                    Badge(
-                      containerColor = if (syncState == SyncStateKind.OFFLINE_ERROR) StatusAlarm else StatusPaused,
+              Column(modifier = Modifier.weight(1f)) {
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                  Text(
+                    text =
+                      if (currentTab == AppTab.QUALITY) {
+                        if (s.lang == AppLanguage.UK) "ОТК та заміри" else "ОТК и замеры"
+                      } else {
+                        currentTab.localizedLabel(s)
+                      },
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                  Surface(
+                    shape = RoundedCornerShape(99.dp),
+                    color =
+                      if (currentWorkshopShift.isNight) Color(0xFF1E293B).copy(alpha = 0.85f)
+                      else StatusPaused.copy(alpha = 0.16f),
+                    modifier = Modifier.testTag("topbar_shift_badge"),
+                  ) {
+                    Row(
+                      modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(3.dp),
                     ) {
+                      Icon(
+                        imageVector =
+                          if (currentWorkshopShift.isNight) Icons.Outlined.NightsStay
+                          else Icons.Outlined.WbSunny,
+                        contentDescription = null,
+                        tint = if (currentWorkshopShift.isNight) Color(0xFF93C5FD) else StatusPaused,
+                        modifier = Modifier.size(12.dp),
+                      )
                       Text(
-                        text = if (pendingSyncSummary.total > 99) "99+" else pendingSyncSummary.total.toString(),
+                        text = currentWorkshopShift.headerLabel(s.lang),
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = if (currentWorkshopShift.isNight) Color.White else MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
                       )
                     }
                   }
-                ) {
+                }
+                Text(
+                  text = "${user.fullName} · ${user.roleEnum.localizedLabel(s.lang)}",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+              IconButton(
+                onClick = { showSyncQueueDialog = true },
+                modifier = Modifier.testTag("topbar_sync_button"),
+              ) {
+                if (pendingSyncSummary.total > 0) {
+                  BadgedBox(
+                    badge = {
+                      Badge(
+                        containerColor = if (syncState == SyncStateKind.OFFLINE_ERROR) StatusAlarm else StatusPaused,
+                      ) {
+                        Text(
+                          text = if (pendingSyncSummary.total > 99) "99+" else pendingSyncSummary.total.toString(),
+                        )
+                      }
+                    }
+                  ) {
+                    Icon(
+                      imageVector = Icons.Outlined.Sync,
+                      contentDescription = s.syncTooltip,
+                      tint = syncTint,
+                      modifier = Modifier.size(20.dp).rotate(syncRotation),
+                    )
+                  }
+                } else {
                   Icon(
                     imageVector = Icons.Outlined.Sync,
                     contentDescription = s.syncTooltip,
                     tint = syncTint,
-                    modifier = Modifier.size(22.dp).rotate(syncRotation),
+                    modifier = Modifier.size(20.dp).rotate(syncRotation),
                   )
                 }
-              } else {
+              }
+              IconButton(
+                onClick = vm::logout,
+                modifier = Modifier.testTag("topbar_lock_button"),
+              ) {
                 Icon(
-                  imageVector = Icons.Outlined.Sync,
-                  contentDescription = s.syncTooltip,
-                  tint = syncTint,
-                  modifier = Modifier.size(22.dp).rotate(syncRotation),
+                  imageVector = Icons.Outlined.Lock,
+                  contentDescription = s.switchUser,
+                  modifier = Modifier.size(20.dp),
                 )
               }
             }
-            IconButton(
-              onClick = vm::logout,
-              modifier = Modifier.testTag("topbar_lock_button"),
-            ) {
-              Icon(
-                imageVector = Icons.Outlined.Lock,
-                contentDescription = s.switchUser,
-              )
-            }
-          },
-        )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+          }
+        }
       },
       bottomBar = {
         if (!useRail) {
@@ -373,7 +428,7 @@ private fun CncAppRoot(vm: WorkshopViewModel) {
       Row(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
         if (useRail) {
           NavigationRail(
-            modifier = Modifier.fillMaxHeight().verticalScroll(rememberScrollState()),
+            modifier = Modifier.fillMaxHeight().navigationBarsPadding().verticalScroll(rememberScrollState()),
             containerColor = MaterialTheme.colorScheme.surface,
           ) {
             visibleTabs.forEach { tab ->
@@ -561,6 +616,7 @@ private fun CncAppRoot(vm: WorkshopViewModel) {
                     onSendDefectPhotoTelegram = vm::sendDefectPhotoTelegram,
                     onSendInspectionTelegram = vm::sendInspectionTelegram,
                     onBuildQualityCsv = vm::buildQualityCsv,
+                    nowMillis = nowMillis,
                   )
                 AppTab.TECH_CARDS ->
                   TechCardsScreen(
@@ -570,7 +626,8 @@ private fun CncAppRoot(vm: WorkshopViewModel) {
                     canEdit =
                       isAdmin ||
                         user.roleEnum == UserRole.OPERATOR ||
-                        user.roleEnum == UserRole.QC_INSPECTOR,
+                        user.roleEnum == UserRole.QC_INSPECTOR ||
+                        user.roleEnum == UserRole.SETTER,
                     canApplyToMachine = { m -> isAdmin || vm.canControlMachine(m) },
                     onSaveTechCard = vm::saveTechCard,
                     onDeleteTechCard = vm::deleteTechCard,
@@ -649,6 +706,7 @@ private fun CncAppRoot(vm: WorkshopViewModel) {
                     localServerStatus = localServerStatus,
                     onSetLocalServerEnabled = vm::setLocalServerEnabled,
                     onRegenerateLocalServerKey = vm::regenerateLocalServerKey,
+                    onSendLocalServerQrTelegram = { vm.sendLocalServerQrToTelegram(manual = true) },
                     onSetupTelegramMenu = vm::setupTelegramBotMenu,
                     onLogout = vm::logout,
                   )
@@ -699,7 +757,7 @@ private fun ScrollableBottomNavBar(
         modifier =
           Modifier.fillMaxWidth()
             .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 4.dp, vertical = 6.dp),
+            .padding(horizontal = 4.dp, vertical = 2.dp),
         horizontalArrangement = Arrangement.SpaceEvenly,
         verticalAlignment = Alignment.CenterVertically,
       ) {
@@ -717,21 +775,21 @@ private fun ScrollableBottomNavBar(
 
           Column(
             modifier =
-              Modifier.widthIn(min = 66.dp)
-                .heightIn(min = 56.dp)
-                .clip(RoundedCornerShape(14.dp))
+              Modifier.widthIn(min = 60.dp)
+                .heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(12.dp))
                 .clickable(role = Role.Tab, onClick = { onSelectTab(tab) })
                 .semantics { selected = isSelected }
-                .padding(horizontal = 6.dp, vertical = 4.dp)
+                .padding(horizontal = 5.dp, vertical = 2.dp)
                 .testTag("nav_${tab.route}"),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
           ) {
             Box(
               modifier =
-                Modifier.width(52.dp)
-                  .height(30.dp)
-                  .clip(RoundedCornerShape(15.dp))
+                Modifier.width(44.dp)
+                  .height(24.dp)
+                  .clip(RoundedCornerShape(12.dp))
                   .background(indicatorColor),
               contentAlignment = Alignment.Center,
             ) {
@@ -744,7 +802,7 @@ private fun ScrollableBottomNavBar(
                 )
               }
             }
-            Spacer(modifier = Modifier.height(2.dp))
+            Spacer(modifier = Modifier.height(1.dp))
             Text(
               text = tab.localizedLabel(s),
               style = MaterialTheme.typography.labelSmall,

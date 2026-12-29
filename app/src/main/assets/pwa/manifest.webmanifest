@@ -1,0 +1,10 @@
+{
+  "name": "CNC Plus WPA",
+  "short_name": "CNC WPA",
+  "description": "Оффлайн-модуль цеха ЧПУ (простои, брак, табель) с localStorage-синхронизацией",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0B1017",
+  "theme_color": "#0B1017",
+  "lang": "ru"
+}

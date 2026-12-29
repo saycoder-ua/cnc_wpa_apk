@@ -30,10 +30,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.BarChart
 import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DateRange
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material.icons.outlined.ListAlt
@@ -81,10 +84,13 @@ import com.example.data.TimesheetEntryEntity
 import com.example.data.UserRole
 import com.example.data.WorkshopConfig
 import com.example.data.localizedLabel
+import com.example.domain.BrigadePayrollBreakdown
 import com.example.domain.FormatUtils
 import com.example.domain.PayrollCalculator
 import com.example.domain.ShiftBrigade
 import com.example.domain.ShiftScheduleHelper
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.PathEffect
 import com.example.ui.components.IndustrialCard
 import com.example.ui.components.MonoValue
 import com.example.ui.components.SectionHeader
@@ -161,6 +167,11 @@ fun TimesheetScreen(
       PayrollCalculator.calculateMonthly(effectiveEmployee, monthEntries.values.toList(), config)
     }
 
+  val brigadePayroll =
+    remember(employees, timesheets, monthPrefix, config) {
+      PayrollCalculator.calculateByBrigade(employees, timesheets, monthPrefix, config)
+    }
+
   val shiftLabelCounts =
     remember(monthEntries) {
       monthEntries.values
@@ -195,8 +206,8 @@ fun TimesheetScreen(
   Column(modifier = Modifier.fillMaxSize()) {
     // Sub-tab selector: Details / Calendar Grid / Shift Distribution
     LazyRow(
-      contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
+      contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+      horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
       item {
         FilterChip(
@@ -244,23 +255,31 @@ fun TimesheetScreen(
           else visibleRosterEmployees.filter { ShiftBrigade.fromCode(it.shiftType) == rosterBrigadeFilter }
         }
       val machinesByEmp = remember(machines) { machines.groupBy { it.assignedOperatorId } }
+      val daySchedule =
+        remember(rosterDate) {
+          ShiftScheduleHelper.resolveDayScheduleSummary(rosterDate)
+        }
       val dayRosterCounts =
         remember(visibleRosterEmployees, timesheets, rosterDateIso) {
-          val resolved =
-            visibleRosterEmployees.map { emp ->
-              ShiftScheduleHelper.resolveEmployeeShift(emp, timesheets, rosterDateIso)
-            }
           ShiftBrigade.entries.associateWith { br ->
-            resolved.count { it.shiftLabel.equals(br.shortCode, ignoreCase = true) }
+            visibleRosterEmployees.count { ShiftBrigade.fromCode(it.shiftType) == br }
           }
+        }
+      fun phaseColor(phase: com.example.domain.BrigadeDayPhase): Color =
+        when (phase) {
+          com.example.domain.BrigadeDayPhase.DAY -> StatusRunning
+          com.example.domain.BrigadeDayPhase.NIGHT -> Color(0xFF3B82F6)
+          com.example.domain.BrigadeDayPhase.RECOVERY -> StatusPaused
+          com.example.domain.BrigadeDayPhase.OFF -> Color(0xFF64748B)
+          com.example.domain.BrigadeDayPhase.OFFICE_5_2 -> Color(0xFF06B6D4)
         }
 
       LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
       ) {
-        // Date navigator for Shift Distribution
+        // Date navigator & 4-brigade cycle phase summary
         item {
           IndustrialCard(borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)) {
             Row(
@@ -286,9 +305,9 @@ fun TimesheetScreen(
                 Text(
                   text =
                     if (rosterDateIso == todayIso) {
-                      if (uk) "Сьогоднішня зміна" else "Сегодняшняя смена"
+                      if (uk) "Графік на сьогодні: Д12 → Н12 → ОТС → ВИХ" else "График на сегодня: Д12 → Н12 → ОТС → ВЫХ"
                     } else {
-                      if (uk) "Планування на дату" else "Планирование на дату"
+                      if (uk) "Планування на дату: 4 зміни + 5/2" else "Планирование на дату: 4 смены + 5/2"
                     },
                   style = MaterialTheme.typography.labelSmall,
                   color = MaterialTheme.colorScheme.primary,
@@ -305,24 +324,40 @@ fun TimesheetScreen(
               }
             }
             Spacer(Modifier.height(8.dp))
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
               ShiftBrigade.entries.forEach { br ->
+                val phase = daySchedule[br] ?: com.example.domain.BrigadeDayPhase.OFF
+                val pColor = phaseColor(phase)
+                val isSelected = rosterBrigadeFilter == br
                 Surface(
-                  modifier = Modifier.weight(1f),
+                  modifier =
+                    Modifier.weight(1f)
+                      .clip(RoundedCornerShape(10.dp))
+                      .clickable { rosterBrigadeFilter = if (isSelected) null else br },
                   shape = RoundedCornerShape(10.dp),
-                  color = MaterialTheme.colorScheme.surfaceVariant,
+                  color = pColor.copy(alpha = if (isSelected) 0.24f else 0.12f),
+                  border = BorderStroke(if (isSelected) 1.5.dp else 1.dp, pColor.copy(alpha = if (isSelected) 0.85f else 0.35f)),
                 ) {
                   Column(
-                    modifier = Modifier.padding(vertical = 6.dp, horizontal = 4.dp),
+                    modifier = Modifier.padding(vertical = 6.dp, horizontal = 2.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                   ) {
-                    MonoValue(
-                      text = "${dayRosterCounts[br] ?: 0}",
-                      fontSizeSp = 15,
-                      fontWeight = FontWeight.Bold,
-                      color = MaterialTheme.colorScheme.primary,
+                    Text(
+                      text = br.chipLabel(s.lang),
+                      style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                      maxLines = 1,
                     )
-                    Text(br.shortCode, style = MaterialTheme.typography.labelSmall)
+                    MonoValue(
+                      text = phase.shortCode,
+                      fontSizeSp = 12,
+                      fontWeight = FontWeight.Bold,
+                      color = pColor,
+                    )
+                    Text(
+                      text = "${dayRosterCounts[br] ?: 0}",
+                      style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                   }
                 }
               }
@@ -337,7 +372,7 @@ fun TimesheetScreen(
                 ) {
                   Icon(Icons.Outlined.Groups, contentDescription = null, modifier = Modifier.size(18.dp))
                   Spacer(Modifier.width(6.dp))
-                  Text(if (uk) "Призначити зміну групі" else "Назначить смену группе")
+                  Text(if (uk) "Призначити зміну групі" else "Назначить смену группе", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 OutlinedButton(
                   onClick = { rosterDate = LocalDate.now() },
@@ -363,10 +398,13 @@ fun TimesheetScreen(
               )
             }
             items(ShiftBrigade.entries) { br ->
+              val phase = daySchedule[br] ?: com.example.domain.BrigadeDayPhase.OFF
               FilterChip(
                 selected = rosterBrigadeFilter == br,
                 onClick = { rosterBrigadeFilter = br },
-                label = { Text("${br.shortCode} (${visibleRosterEmployees.count { ShiftBrigade.fromCode(it.shiftType) == br }})") },
+                label = {
+                  Text("${br.chipLabel(s.lang)} · ${phase.shortCode} (${dayRosterCounts[br] ?: 0})")
+                },
                 modifier = Modifier.testTag("roster_brigade_${br.code.lowercase()}"),
               )
             }
@@ -376,6 +414,7 @@ fun TimesheetScreen(
         items(filteredRoster, key = { it.id }) { emp ->
           val resolved = ShiftScheduleHelper.resolveEmployeeShift(emp, timesheets, rosterDateIso)
           val empBrigade = ShiftBrigade.fromCode(emp.shiftType)
+          val pColor = phaseColor(resolved.phase)
           val assignedMachines = machinesByEmp[emp.id].orEmpty()
           IndustrialCard(
             modifier =
@@ -387,7 +426,7 @@ fun TimesheetScreen(
                   subTab = TimesheetSubTab.DETAILS
                 }
               }.testTag("roster_emp_card_${emp.id}"),
-            borderColor = if (resolved.fromTimesheet) StatusRunning.copy(alpha = 0.45f) else null,
+            borderColor = if (resolved.fromTimesheet) StatusRunning.copy(alpha = 0.45f) else pColor.copy(alpha = 0.30f),
           ) {
             Row(
               modifier = Modifier.fillMaxWidth(),
@@ -408,22 +447,19 @@ fun TimesheetScreen(
               StatusPill(
                 label =
                   if (resolved.fromTimesheet) "${resolved.shiftLabel} · ${"%.0f".format(resolved.plannedOrActualHours)}${s.hoursShort}"
-                  else resolved.shiftLabel,
-                color = if (resolved.fromTimesheet) StatusRunning else MaterialTheme.colorScheme.primary,
-                backgroundColor =
-                  if (resolved.fromTimesheet) LocalCncColors.current.runningBg
-                  else MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+                  else resolved.phase.shortCode,
+                color = pColor,
+                backgroundColor = pColor.copy(alpha = 0.14f),
               )
             }
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(4.dp))
             Text(
               text =
                 if (resolved.fromTimesheet) {
-                  if (uk) "Підтверджено в табелі на $rosterDateIso · Бригада: ${empBrigade.title(s.lang)}"
-                  else "Подтверждено в табеле на $rosterDateIso · Бригада: ${empBrigade.title(s.lang)}"
+                  if (uk) "В табелі на $rosterDateIso · ${empBrigade.chipLabel(s.lang)} · ${resolved.phase.label(s.lang)}"
+                  else "В табеле на $rosterDateIso · ${empBrigade.chipLabel(s.lang)} · ${resolved.phase.label(s.lang)}"
                 } else {
-                  if (uk) "За базовою бригадою: ${empBrigade.title(s.lang)}"
-                  else "По базовой бригаде: ${empBrigade.title(s.lang)}"
+                  "${empBrigade.chipLabel(s.lang)} · ${resolved.phase.label(s.lang)}"
                 },
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -432,10 +468,11 @@ fun TimesheetScreen(
               Spacer(Modifier.height(6.dp))
               LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 items(ShiftBrigade.entries) { br ->
+                  val brPhase = daySchedule[br] ?: com.example.domain.BrigadeDayPhase.OFF
                   FilterChip(
                     selected = empBrigade == br,
                     onClick = { onAssignEmployeeBrigade(emp, br.code) },
-                    label = { Text(br.shortCode) },
+                    label = { Text("${br.chipLabel(s.lang)} (${brPhase.shortCode})") },
                     modifier = Modifier.testTag("assign_brigade_${emp.id}_${br.code.lowercase()}"),
                   )
                 }
@@ -448,8 +485,8 @@ fun TimesheetScreen(
     } else {
       LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
       ) {
         // Month Switcher
         item {
@@ -470,6 +507,17 @@ fun TimesheetScreen(
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = if (uk) "Наступний місяць" else "Следующий месяц")
               }
             }
+          }
+        }
+
+        // Shift Payroll Comparison Chart (Operators vs Setters by Brigade)
+        if (canSeeRoster && subTab == TimesheetSubTab.DETAILS) {
+          item {
+            ShiftPayrollChartCard(
+              data = brigadePayroll,
+              monthLabel = FormatUtils.formatMonth(selectedMonth, s.lang),
+              lang = s.lang,
+            )
           }
         }
 
@@ -1273,3 +1321,397 @@ private fun EditTimesheetDayDialog(
     },
   )
 }
+
+@Composable
+private fun ShiftPayrollChartCard(
+  data: List<BrigadePayrollBreakdown>,
+  monthLabel: String,
+  lang: AppLanguage,
+) {
+  val uk = lang == AppLanguage.UK
+  var expanded by remember { mutableStateOf(true) }
+  var selectedBrigade by remember { mutableStateOf<ShiftBrigade?>(null) }
+
+  val totalOp = remember(data) { data.sumOf { it.operatorPay } }
+  val totalSetter = remember(data) { data.sumOf { it.setterPay } }
+  val totalOther = remember(data) { data.sumOf { it.otherPay } }
+  val totalAll = totalOp + totalSetter + totalOther
+  val maxValue =
+    remember(data) {
+      data.maxOfOrNull { maxOf(it.operatorPay, it.setterPay) } ?: 0.0
+    }
+  val hasAnyData = maxValue > 0.0 || totalOther > 0.0
+
+  val operatorColor = StatusRunning
+  val setterColor = Color(0xFF38BDF8)
+  val otherColor = StatusPaused
+  val gridColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+  val highlightBg = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+
+  val selectedRow =
+    remember(data, selectedBrigade) {
+      selectedBrigade?.let { br -> data.firstOrNull { it.brigade == br } }
+        ?: data.maxByOrNull { it.operatorAndSetterPay }
+    }
+
+  IndustrialCard(
+    borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.35f),
+    modifier = Modifier.testTag("ts_payroll_chart_card"),
+  ) {
+    // Collapsible header (48.dp min touch target)
+    Row(
+      modifier =
+        Modifier.fillMaxWidth()
+          .heightIn(min = 48.dp)
+          .clip(RoundedCornerShape(10.dp))
+          .clickable { expanded = !expanded }
+          .testTag("ts_payroll_chart_toggle"),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.weight(1f),
+      ) {
+        Icon(
+          Icons.Outlined.BarChart,
+          contentDescription = null,
+          tint = MaterialTheme.colorScheme.primary,
+          modifier = Modifier.size(20.dp),
+        )
+        Column {
+          Text(
+            text = if (uk) "Нарахування по змінах (₴)" else "Начисления по сменам (₴)",
+            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+          Text(
+            text = "$monthLabel · ${if (uk) "Оператори + наладчики" else "Операторы + наладчики"}",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+      }
+      Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        MonoValue(
+          text = FormatUtils.formatCurrency(totalOp + totalSetter),
+          fontSizeSp = 14,
+          fontWeight = FontWeight.Bold,
+          color = operatorColor,
+        )
+        Icon(
+          if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+          contentDescription = if (expanded) (if (uk) "Згорнути" else "Свернуть") else (if (uk) "Розгорнути" else "Развернуть"),
+          tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+    }
+
+    if (!expanded) return@IndustrialCard
+
+    Spacer(Modifier.height(8.dp))
+
+    // Legend row
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.spacedBy(10.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      ShiftPayrollLegendDot(
+        color = operatorColor,
+        label = "${if (uk) "Оператори" else "Операторы"}: ${formatCompactHryvnia(totalOp)}",
+      )
+      ShiftPayrollLegendDot(
+        color = setterColor,
+        label = "${if (uk) "Наладчики" else "Наладчики"}: ${formatCompactHryvnia(totalSetter)}",
+      )
+      if (totalOther > 0.0) {
+        ShiftPayrollLegendDot(
+          color = otherColor,
+          label = "${if (uk) "Інші" else "Прочие"}: ${formatCompactHryvnia(totalOther)}",
+        )
+      }
+    }
+
+    Spacer(Modifier.height(10.dp))
+
+    if (!hasAnyData) {
+      Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        Row(
+          modifier = Modifier.padding(14.dp),
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Icon(
+            Icons.Outlined.BarChart,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(22.dp),
+          )
+          Text(
+            text =
+              if (uk) "За $monthLabel немає заповнених змін для графіка нарахувань"
+              else "За $monthLabel нет заполненных смен для графика начислений",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+      }
+      return@IndustrialCard
+    }
+
+    val safeMax = maxValue.coerceAtLeast(1.0)
+    val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(8f, 8f), 0f) }
+
+    // Chart area with Y-axis labels + grouped vertical bars
+    Row(modifier = Modifier.fillMaxWidth().height(152.dp)) {
+      Column(
+        modifier = Modifier.width(44.dp).padding(end = 4.dp, bottom = 2.dp),
+        verticalArrangement = Arrangement.SpaceBetween,
+        horizontalAlignment = Alignment.End,
+      ) {
+        Text(
+          text = formatCompactHryvnia(safeMax, withCurrency = false),
+          style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontSize = 10.sp),
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 1,
+        )
+        Text(
+          text = formatCompactHryvnia(safeMax / 2.0, withCurrency = false),
+          style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontSize = 10.sp),
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 1,
+        )
+        Text(
+          text = "0",
+          style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontSize = 10.sp),
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+
+      Box(modifier = Modifier.weight(1f).fillMaxSize()) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+          val w = size.width
+          val h = size.height
+          val topPad = 6.dp.toPx()
+          val chartH = (h - topPad).coerceAtLeast(1f)
+
+          // Horizontal reference gridlines (max, 50%, 0)
+          listOf(0f, 0.5f, 1f).forEach { frac ->
+            val y = topPad + chartH * frac
+            drawLine(
+              color = gridColor,
+              start = Offset(0f, y),
+              end = Offset(w, y),
+              strokeWidth = if (frac == 1f) 1.5f else 1f,
+              pathEffect = if (frac == 1f) null else dashEffect,
+            )
+          }
+
+          val count = data.size.coerceAtLeast(1)
+          val slotW = w / count
+          val barGap = 4.dp.toPx()
+          val barW = ((slotW * 0.62f - barGap) / 2f).coerceIn(6.dp.toPx(), 22.dp.toPx())
+          val corner = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+
+          data.forEachIndexed { idx, row ->
+            val centerX = slotW * idx + slotW / 2f
+            if (selectedRow?.brigade == row.brigade) {
+              drawRoundRect(
+                color = highlightBg,
+                topLeft = Offset(slotW * idx + 2.dp.toPx(), 0f),
+                size = Size((slotW - 4.dp.toPx()).coerceAtLeast(1f), h),
+                cornerRadius = CornerRadius(8.dp.toPx(), 8.dp.toPx()),
+              )
+            }
+
+            val opH = ((row.operatorPay / safeMax).toFloat() * chartH).coerceAtLeast(if (row.operatorPay > 0.0) 3.dp.toPx() else 0f)
+            val setH = ((row.setterPay / safeMax).toFloat() * chartH).coerceAtLeast(if (row.setterPay > 0.0) 3.dp.toPx() else 0f)
+
+            val opLeft = centerX - barGap / 2f - barW
+            val setLeft = centerX + barGap / 2f
+
+            if (opH > 0f) {
+              drawRoundRect(
+                color = operatorColor,
+                topLeft = Offset(opLeft, h - opH),
+                size = Size(barW, opH),
+                cornerRadius = corner,
+              )
+            }
+            if (setH > 0f) {
+              drawRoundRect(
+                color = setterColor,
+                topLeft = Offset(setLeft, h - setH),
+                size = Size(barW, setH),
+                cornerRadius = corner,
+              )
+            }
+          }
+        }
+
+        // Invisible clickable overlay columns (48.dp+ touch target height)
+        Row(modifier = Modifier.fillMaxSize()) {
+          data.forEach { row ->
+            Box(
+              modifier =
+                Modifier.weight(1f)
+                  .fillMaxSize()
+                  .clickable { selectedBrigade = row.brigade }
+                  .testTag("ts_payroll_bar_${row.brigade.code.lowercase()}"),
+            )
+          }
+        }
+      }
+    }
+
+    Spacer(Modifier.height(4.dp))
+
+    // Shift X-axis labels aligned with bars
+    Row(modifier = Modifier.fillMaxWidth().padding(start = 44.dp)) {
+      data.forEach { row ->
+        val isSelected = selectedRow?.brigade == row.brigade
+        Column(
+          modifier =
+            Modifier.weight(1f)
+              .clip(RoundedCornerShape(6.dp))
+              .clickable { selectedBrigade = row.brigade }
+              .padding(vertical = 4.dp),
+          horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+          Text(
+            text = row.brigade.chipLabel(lang),
+            style =
+              MaterialTheme.typography.labelSmall.copy(
+                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+              ),
+            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+          )
+          Text(
+            text = formatCompactHryvnia(row.operatorAndSetterPay, withCurrency = false),
+            style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontSize = 9.sp),
+            color = if (isSelected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+            maxLines = 1,
+          )
+        }
+      }
+    }
+
+    // Selected shift detailed breakdown
+    if (selectedRow != null) {
+      Spacer(Modifier.height(8.dp))
+      Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth().testTag("ts_payroll_chart_detail"),
+      ) {
+        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text(
+              text = selectedRow.brigade.title(lang),
+              style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f),
+            )
+            MonoValue(
+              text = FormatUtils.formatCurrency(selectedRow.totalPay),
+              fontSizeSp = 13,
+              fontWeight = FontWeight.Bold,
+              color = MaterialTheme.colorScheme.onSurface,
+            )
+          }
+          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(
+              text = "${if (uk) "Оператори" else "Операторы"} (${selectedRow.operatorCount}) · ${"%.1f".format(selectedRow.operatorHours)} ${if (uk) "год" else "ч"}",
+              style = MaterialTheme.typography.labelSmall,
+              color = operatorColor,
+            )
+            MonoValue(
+              text = FormatUtils.formatCurrency(selectedRow.operatorPay),
+              fontSizeSp = 12,
+              fontWeight = FontWeight.SemiBold,
+              color = operatorColor,
+            )
+          }
+          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(
+              text = "${if (uk) "Наладчики" else "Наладчики"} (${selectedRow.setterCount}) · ${"%.1f".format(selectedRow.setterHours)} ${if (uk) "год" else "ч"}",
+              style = MaterialTheme.typography.labelSmall,
+              color = setterColor,
+            )
+            MonoValue(
+              text = FormatUtils.formatCurrency(selectedRow.setterPay),
+              fontSizeSp = 12,
+              fontWeight = FontWeight.SemiBold,
+              color = setterColor,
+            )
+          }
+          if (selectedRow.otherPay > 0.0) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+              Text(
+                text = if (uk) "Інші ролі (всього змін: ${selectedRow.shiftCount})" else "Прочие роли (всего смен: ${selectedRow.shiftCount})",
+                style = MaterialTheme.typography.labelSmall,
+                color = otherColor,
+              )
+              MonoValue(
+                text = FormatUtils.formatCurrency(selectedRow.otherPay),
+                fontSizeSp = 12,
+                fontWeight = FontWeight.SemiBold,
+                color = otherColor,
+              )
+            }
+          }
+        }
+      }
+    }
+
+    if (totalAll > 0.0) {
+      Spacer(Modifier.height(6.dp))
+      Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(
+          text = if (uk) "Всього ФОП цеху за місяць" else "Всего ФОТ цеха за месяц",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        MonoValue(
+          text = FormatUtils.formatCurrency(totalAll),
+          fontSizeSp = 12,
+          fontWeight = FontWeight.Bold,
+          color = MaterialTheme.colorScheme.primary,
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun ShiftPayrollLegendDot(color: Color, label: String) {
+  Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+    Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(color))
+    Text(
+      text = label,
+      style = MaterialTheme.typography.labelSmall,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+      maxLines = 1,
+    )
+  }
+}
+
+private fun formatCompactHryvnia(amount: Double, withCurrency: Boolean = true): String {
+  val suffix = if (withCurrency) " ₴" else ""
+  return when {
+    amount >= 1_000_000.0 -> "${"%.1f".format(amount / 1_000_000.0)}M$suffix"
+    amount >= 1_000.0 -> "${"%.1f".format(amount / 1_000.0)}k$suffix"
+    else -> "${"%.0f".format(amount)}$suffix"
+  }
+}
+

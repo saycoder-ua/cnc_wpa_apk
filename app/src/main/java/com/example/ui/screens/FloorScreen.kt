@@ -165,8 +165,8 @@ fun FloorScreen(
 
   LazyColumn(
     modifier = Modifier.fillMaxSize(),
-    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-    verticalArrangement = Arrangement.spacedBy(12.dp),
+    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+    verticalArrangement = Arrangement.spacedBy(8.dp),
   ) {
     // Real-time Workshop / Status / Shift Filter Strip
     item {
@@ -602,7 +602,7 @@ private fun FloorMachineTile(
   val s = LocalStrings.current
   val statusColor = machineStatusColor(machine.statusEnum)
   val statusBg = machineStatusBg(machine.statusEnum)
-  val nextStop = remember(machine) { PlanningAndMaintenanceEngine.computeNextStop(machine) }
+  val nextStop = remember(machine, nowMillis / 1000L) { PlanningAndMaintenanceEngine.computeNextStop(machine, nowMillis) }
   val timerColor =
     when {
       machine.statusEnum == MachineStatus.ALARM || nextStop.isCritical -> StatusAlarm

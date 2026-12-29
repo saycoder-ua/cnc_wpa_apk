@@ -38,6 +38,7 @@ class LocalSyncHttpServer(
   private val workshopNameProvider: () -> String,
   private val deviceIdProvider: () -> String,
   private val mergeHandler: suspend (WorkshopSnapshot) -> WorkshopSnapshot,
+  private val assetProvider: ((String) -> Pair<String, ByteArray>?)? = null,
 ) {
   private val running = AtomicBoolean(false)
   private val syncCount = AtomicInteger(0)
@@ -221,6 +222,20 @@ class LocalSyncHttpServer(
               writeJsonResponse(output, 400, "Bad Request", """{"ok":false,"error":"Invalid sync payload"}""")
             }
         }
+        method == "GET" && path.startsWith("/api/").not() -> {
+          val asset = assetProvider?.invoke(path)
+          if (asset != null) {
+            val cacheHeader =
+              if (path == "/sw.js" || path == "/" || path == "/index.html") {
+                "no-cache"
+              } else {
+                "public, max-age=3600"
+              }
+            writeRawResponse(output, 200, "OK", asset.first, asset.second, cacheHeader)
+          } else {
+            writeJsonResponse(output, 404, "Not Found", """{"ok":false,"error":"Not found"}""")
+          }
+        }
         else -> {
           writeJsonResponse(output, 404, "Not Found", """{"ok":false,"error":"Not found"}""")
         }
@@ -260,12 +275,30 @@ class LocalSyncHttpServer(
   }
 
   private fun writeJsonResponse(output: java.io.OutputStream, code: Int, reason: String, body: String) {
-    val bodyBytes = body.toByteArray(StandardCharsets.UTF_8)
+    writeRawResponse(
+      output = output,
+      code = code,
+      reason = reason,
+      contentType = "application/json; charset=utf-8",
+      bodyBytes = body.toByteArray(StandardCharsets.UTF_8),
+      cacheControl = "no-store",
+    )
+  }
+
+  private fun writeRawResponse(
+    output: java.io.OutputStream,
+    code: Int,
+    reason: String,
+    contentType: String,
+    bodyBytes: ByteArray,
+    cacheControl: String = "no-store",
+  ) {
     val header =
       buildString {
         append("HTTP/1.1 $code $reason\r\n")
-        append("Content-Type: application/json; charset=utf-8\r\n")
+        append("Content-Type: $contentType\r\n")
         append("Content-Length: ${bodyBytes.size}\r\n")
+        append("Cache-Control: $cacheControl\r\n")
         append("Connection: close\r\n")
         append("Access-Control-Allow-Origin: *\r\n")
         append("Access-Control-Allow-Headers: Content-Type, x-key, x-access-key\r\n")

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -252,6 +253,7 @@ fun InventoryScreen(
   }
 
   Scaffold(
+    contentWindowInsets = WindowInsets(0, 0, 0, 0),
     floatingActionButton = {
       if (allowManage && mode == InventoryMode.STOCK) {
         FloatingActionButton(
@@ -281,7 +283,7 @@ fun InventoryScreen(
     Column(modifier = Modifier.fillMaxSize().padding(innerPad)) {
       // Top Mode Chips + CSV Tables button
       Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
       ) {
@@ -316,7 +318,7 @@ fun InventoryScreen(
       if (mode == InventoryMode.STOCK) {
         // KPI Summary Strip
         Row(
-          modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
           horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           InventoryKpiCard(
@@ -339,11 +341,11 @@ fun InventoryScreen(
           )
         }
 
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(4.dp))
 
         // Search by name / SKU / metal grade / diameter + QR/Barcode scan
         Row(
-          modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -407,7 +409,7 @@ fun InventoryScreen(
 
         // View Mode Switcher (Icon / List / Detailed) + Category Filter Chips
         Row(
-          modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
           horizontalArrangement = Arrangement.spacedBy(6.dp),
           verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -430,7 +432,7 @@ fun InventoryScreen(
 
         // Category Filter Chips
         LazyRow(
-          contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
           horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
           items(InventoryFilterChip.entries) { chip ->
@@ -463,8 +465,8 @@ fun InventoryScreen(
         } else {
           LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 88.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 72.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
           ) {
             when (viewMode) {
               InventoryViewMode.ICON -> {
@@ -526,7 +528,7 @@ fun InventoryScreen(
         // Movement History Tab
         LazyColumn(
           modifier = Modifier.fillMaxSize(),
-          contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
           verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           if (movements.isEmpty()) {

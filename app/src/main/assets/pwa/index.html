@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0B1017" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <title>CNC Plus WPA — Оффлайн PWA</title>
+  <style>
+    :root {
+      --bg: #0B1017;
+      --surface: #131B26;
+      --surface-2: #1A2433;
+      --border: #253347;
+      --text: #E6EDF5;
+      --muted: #93A3B8;
+      --primary: #38BDF8;
+      --ok: #22C55E;
+      --warn: #F59E0B;
+      --err: #EF4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 12px 12px 28px;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.4;
+    }
+    .wrap { max-width: 680px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 12px;
+    }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    h1 { font-size: 18px; margin: 0; }
+    h2 { font-size: 15px; margin: 0 0 8px; color: var(--primary); }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+    }
+    .badge.ok { color: var(--ok); border-color: rgba(34, 197, 94, 0.45); }
+    .badge.warn { color: var(--warn); border-color: rgba(245, 158, 11, 0.45); }
+    .badge.err { color: var(--err); border-color: rgba(239, 68, 68, 0.45); }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    @media (max-width: 480px) { .row { grid-template-columns: 1fr; } }
+    label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    input, select, button {
+      width: 100%;
+      min-height: 44px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      padding: 8px 10px;
+      font-size: 14px;
+    }
+    button {
+      cursor: pointer;
+      font-weight: 600;
+      background: var(--primary);
+      color: #06131F;
+      border: none;
+    }
+    button.secondary {
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+    .tab.active { background: var(--primary); color: #06131F; }
+    .status-line { font-size: 12px; color: var(--muted); margin-top: 6px; word-break: break-word; }
+    .list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+    .item {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 10px;
+      font-size: 13px;
+    }
+    .item-top { display: flex; justify-content: space-between; gap: 8px; font-weight: 600; }
+    .item-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .hidden { display: none; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card header">
+      <div>
+        <h1>CNC Plus WPA · PWA</h1>
+        <div class="status-line">Оффлайн localStorage + слияние без конфликтов</div>
+      </div>
+      <div style="display:flex; gap:6px; align-items:center;">
+        <span id="netBadge" class="badge ok">Online</span>
+        <span id="outboxBadge" class="badge warn mono">Очередь: 0</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Подключение к LAN-серверу</h2>
+      <div class="row">
+        <div>
+          <label for="serverUrl">Адрес сервера</label>
+          <input id="serverUrl" type="url" placeholder="http://192.168.1.10:8080" />
+        </div>
+        <div>
+          <label for="accessKey">Ключ доступа (x-key)</label>
+          <input id="accessKey" type="password" autocomplete="off" placeholder="Ключ из QR / Настроек" />
+        </div>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <button id="saveConnBtn" class="secondary" type="button">Сохранить</button>
+        <button id="syncBtn" type="button">Синхронизировать сейчас</button>
+      </div>
+      <div id="syncStatus" class="status-line">Ожидание синхронизации…</div>
+    </div>
+
+    <div class="card">
+      <div class="tabs">
+        <button class="tab active" data-tab="downtime" type="button">Простой</button>
+        <button class="tab secondary" data-tab="defect" type="button">Брак</button>
+        <button class="tab secondary" data-tab="timesheet" type="button">Табель</button>
+      </div>
+
+      <form id="downtimeForm" style="margin-top:10px; display:flex; flex-direction:column; gap:8px;">
+        <div class="row">
+          <div>
+            <label for="dtMachine">Станок</label>
+            <input id="dtMachine" required placeholder="ЧПУ-01" />
+          </div>
+          <div>
+            <label for="dtReason">Причина</label>
+            <select id="dtReason">
+              <option value="1|Переналадка">1 — Переналадка</option>
+              <option value="2|Инструмент">2 — Замена инструмента</option>
+              <option value="3|Нет материала">3 — Нет материала</option>
+              <option value="5|Авария">5 — Авария / поломка</option>
+              <option value="8|Контроль ОТК">8 — Контроль ОТК</option>
+              <option value="11|Прочее">11 — Прочее</option>
+            </select>
+          </div>
+        </div>
+        <div>
+          <label for="dtNote">Комментарий</label>
+          <input id="dtNote" placeholder="Подробности простоя" />
+        </div>
+        <button type="submit">Сохранить простой оффлайн</button>
+      </form>
+
+      <form id="defectForm" class="hidden" style="margin-top:10px; display:flex; flex-direction:column; gap:8px;">
+        <div class="row">
+          <div>
+            <label for="dfMachine">Станок</label>
+            <input id="dfMachine" required placeholder="ЧПУ-01" />
+          </div>
+          <div>
+            <label for="dfQty">Количество</label>
+            <input id="dfQty" type="number" min="1" value="1" required />
+          </div>
+        </div>
+        <div class="row">
+          <div>
+            <label for="dfPart">Деталь / заказ</label>
+            <input id="dfPart" placeholder="ВТ-104" />
+          </div>
+          <div>
+            <label for="dfReason">Причина брака</label>
+            <input id="dfReason" required placeholder="Размер / резьба" />
+          </div>
+        </div>
+        <div>
+          <label for="dfNote">Комментарий</label>
+          <input id="dfNote" placeholder="Операция или инструмент" />
+        </div>
+        <button type="submit">Зарегистрировать брак оффлайн</button>
+      </form>
+
+      <form id="timesheetForm" class="hidden" style="margin-top:10px; display:flex; flex-direction:column; gap:8px;">
+        <div class="row">
+          <div>
+            <label for="tsEmp">Сотрудник (ID или код)</label>
+            <input id="tsEmp" required placeholder="emp-op-1" />
+          </div>
+          <div>
+            <label for="tsDate">Дата</label>
+            <input id="tsDate" type="date" required />
+          </div>
+        </div>
+        <div class="row">
+          <div>
+            <label for="tsShift">Смена</label>
+            <select id="tsShift">
+              <option value="Д12">Д12 (08–20)</option>
+              <option value="Н12">Н12 (20–08)</option>
+              <option value="5/2">5/2 (08–17)</option>
+            </select>
+          </div>
+          <div>
+            <label for="tsHours">Часы</label>
+            <input id="tsHours" type="number" step="0.5" min="0" max="24" value="12" required />
+          </div>
+        </div>
+        <div>
+          <label for="tsNote">Комментарий</label>
+          <input id="tsNote" placeholder="Премия / сверхурочные" />
+        </div>
+        <button type="submit">Сохранить смену в табель</button>
+      </form>
+    </div>
+
+    <div class="card">
+      <h2>Локальные записи (localStorage)</h2>
+      <div id="recordsList" class="list"></div>
+    </div>
+  </div>
+
+  <script src="/sync-store.js"></script>
+  <script>
+    (function () {
+      const store = window.CncWpaSync.createSyncStore();
+      const netBadge = document.getElementById('netBadge');
+      const outboxBadge = document.getElementById('outboxBadge');
+      const syncStatus = document.getElementById('syncStatus');
+      const serverUrlInput = document.getElementById('serverUrl');
+      const accessKeyInput = document.getElementById('accessKey');
+      const recordsList = document.getElementById('recordsList');
+      const tsDate = document.getElementById('tsDate');
+
+      if (!tsDate.value) {
+        tsDate.value = new Date().toISOString().slice(0, 10);
+      }
+
+      const meta = store.loadMeta();
+      serverUrlInput.value = meta.serverUrl || window.location.origin;
+      accessKeyInput.value = meta.accessKey || '';
+
+      function updateBadges() {
+        const online = navigator.onLine;
+        netBadge.textContent = online ? 'Online' : 'Offline';
+        netBadge.className = 'badge ' + (online ? 'ok' : 'err');
+        const count = store.loadOutbox().length;
+        outboxBadge.textContent = 'Очередь: ' + count;
+        outboxBadge.className = 'badge mono ' + (count > 0 ? 'warn' : 'ok');
+      }
+
+      function addRecordCard(title, metaText, subText) {
+        const el = document.createElement('div');
+        el.className = 'item';
+        const top = document.createElement('div');
+        top.className = 'item-top';
+        const tSpan = document.createElement('span');
+        tSpan.textContent = title;
+        const mSpan = document.createElement('span');
+        mSpan.className = 'mono';
+        mSpan.textContent = metaText;
+        top.appendChild(tSpan);
+        top.appendChild(mSpan);
+        el.appendChild(top);
+        if (subText) {
+          const sub = document.createElement('div');
+          sub.className = 'item-sub';
+          sub.textContent = subText;
+          el.appendChild(sub);
+        }
+        recordsList.appendChild(el);
+      }
+
+      function renderRecords() {
+        const state = store.loadState();
+        while (recordsList.firstChild) recordsList.removeChild(recordsList.firstChild);
+
+        state.downtimes.slice(0, 5).forEach((d) => {
+          addRecordCard(
+            'Простой · ' + (d.machineCode || d.machineId),
+            d.endedAt ? 'Закрыт' : 'Открыт',
+            (d.reasonLabel || ('#' + d.reasonCode)) + (d.note ? ' — ' + d.note : '')
+          );
+        });
+        state.defects.slice(0, 5).forEach((d) => {
+          addRecordCard(
+            'Брак · ' + (d.machineCode || d.machineId),
+            (d.qty || 1) + ' шт',
+            (d.reason || '') + (d.partCode ? ' · ' + d.partCode : '') + (d.note ? ' — ' + d.note : '')
+          );
+        });
+        state.timesheets.slice(0, 5).forEach((t) => {
+          addRecordCard(
+            'Табель · ' + (t.employeeId || ''),
+            (t.actualHours || 0) + ' ч',
+            (t.dateIso || '') + ' · ' + (t.shiftLabel || '') + (t.note ? ' — ' + t.note : '')
+          );
+        });
+
+        if (!recordsList.firstChild) {
+          addRecordCard('Локальное хранилище пусто', '0', 'Добавьте простой, брак или табель либо нажмите «Синхронизировать».');
+        }
+        updateBadges();
+      }
+
+      async function runSync(reason) {
+        syncStatus.textContent = 'Синхронизация (' + reason + ')…';
+        const res = await store.syncWithServer();
+        if (res.ok) {
+          const st = res.stats;
+          syncStatus.textContent =
+            'OK · простои: ' + st.downtimesMerged +
+            ', брак: ' + st.defectsMerged +
+            ', табель: ' + st.timesheetsMerged +
+            ', конфликтов решено: ' + st.conflictsResolved;
+          renderRecords();
+        } else {
+          syncStatus.textContent = 'Оффлайн / ошибка: ' + res.reason + (res.retryInMs ? ' (повтор через ' + Math.round(res.retryInMs / 1000) + ' с)' : '');
+          updateBadges();
+        }
+      }
+
+      // Tabs
+      const forms = {
+        downtime: document.getElementById('downtimeForm'),
+        defect: document.getElementById('defectForm'),
+        timesheet: document.getElementById('timesheetForm'),
+      };
+      document.querySelectorAll('.tab').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const target = btn.getAttribute('data-tab');
+          document.querySelectorAll('.tab').forEach((b) => {
+            const active = b.getAttribute('data-tab') === target;
+            b.className = 'tab ' + (active ? 'active' : 'secondary');
+          });
+          Object.keys(forms).forEach((k) => {
+            forms[k].classList.toggle('hidden', k !== target);
+          });
+        });
+      });
+
+      document.getElementById('saveConnBtn').addEventListener('click', () => {
+        store.saveMeta({
+          serverUrl: serverUrlInput.value.trim(),
+          accessKey: accessKeyInput.value.trim(),
+        });
+        syncStatus.textContent = 'Параметры сохранены в localStorage.';
+      });
+
+      document.getElementById('syncBtn').addEventListener('click', () => {
+        store.saveMeta({
+          serverUrl: serverUrlInput.value.trim(),
+          accessKey: accessKeyInput.value.trim(),
+        });
+        runSync('вручную');
+      });
+
+      forms.downtime.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const parts = document.getElementById('dtReason').value.split('|');
+        store.recordDowntime({
+          machineCode: document.getElementById('dtMachine').value.trim(),
+          reasonCode: Number(parts[0]) || 11,
+          reasonLabel: parts[1] || 'Прочее',
+          note: document.getElementById('dtNote').value.trim(),
+        });
+        document.getElementById('dtNote').value = '';
+        renderRecords();
+        if (navigator.onLine) runSync('после записи');
+      });
+
+      forms.defect.addEventListener('submit', (e) => {
+        e.preventDefault();
+        store.recordDefect({
+          machineCode: document.getElementById('dfMachine').value.trim(),
+          qty: Number(document.getElementById('dfQty').value) || 1,
+          partCode: document.getElementById('dfPart').value.trim(),
+          reason: document.getElementById('dfReason').value.trim(),
+          note: document.getElementById('dfNote').value.trim(),
+        });
+        document.getElementById('dfNote').value = '';
+        renderRecords();
+        if (navigator.onLine) runSync('после записи');
+      });
+
+      forms.timesheet.addEventListener('submit', (e) => {
+        e.preventDefault();
+        store.recordTimesheet({
+          employeeId: document.getElementById('tsEmp').value.trim(),
+          dateIso: tsDate.value,
+          shiftLabel: document.getElementById('tsShift').value,
+          actualHours: Number(document.getElementById('tsHours').value) || 0,
+          note: document.getElementById('tsNote').value.trim(),
+        });
+        document.getElementById('tsNote').value = '';
+        renderRecords();
+        if (navigator.onLine) runSync('после записи');
+      });
+
+      window.addEventListener('online', () => {
+        updateBadges();
+        if (store.loadOutbox().length > 0 && store.loadMeta().accessKey) {
+          runSync('восстановление сети');
+        }
+      });
+      window.addEventListener('offline', updateBadges);
+
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.register('/sw.js').catch(() => {});
+      }
+
+      renderRecords();
+    })();
+  </script>
+</body>
+</html>

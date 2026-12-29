@@ -193,11 +193,16 @@ fun BarStockGauge(
         text = "Пруток: ${"%.0f".format(remainingMm)} / ${"%.0f".format(totalMm)} мм",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = 1,
+        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+        modifier = Modifier.weight(1f),
       )
+      Spacer(Modifier.width(6.dp))
       Text(
         text = "≈ $partsLeft шт",
         style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold),
         color = tint,
+        maxLines = 1,
       )
     }
     Spacer(Modifier.height(5.dp))

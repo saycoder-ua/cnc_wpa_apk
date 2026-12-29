@@ -52,6 +52,9 @@ data class MergeReport(
   val ordersMerged: Int = 0,
   val inventoryMerged: Int = 0,
   val techCardsMerged: Int = 0,
+  val downtimesMerged: Int = 0,
+  val defectsMerged: Int = 0,
+  val conflictsResolved: Int = 0,
 )
 
 data class PendingSyncSummary(
@@ -120,18 +123,38 @@ data class PendingSyncSummary(
 }
 
 /**
- * Implements conflict-free merge semantics inspired by CNC Plus WPA `js/merge.js`:
- * - Machines, timesheets, orders, and inventory items merge per ID (latest updatedAt/version wins)
- * - SOS alerts advance monotonically (OPEN -> ACCEPTED -> RESOLVED)
- * - Downtimes, defects, registrations, handovers, movements, checklists, and audit logs deduplicate by UUID
+ * Implements conflict-free, commutative merge semantics shared between the Android app
+ * and the bundled PWA offline `localStorage` client (`assets/pwa/sync-store.js`):
+ * - Machines, timesheets, orders, inventory items, maintenance, and tech cards merge per ID
+ *   using LWW (updatedAt -> version -> deterministic lexical tie-breaker).
+ * - Downtimes prefer closed over open; when both are closed, the latest `endedAt` / longest
+ *   `durationSec` wins while preserving non-blank notes.
+ * - Defects deduplicate by UUID and fill missing optional metadata (`note`, `operationName`,
+ *   `toolRef`, `photoPath`) from whichever copy contains it.
+ * - SOS alerts advance monotonically (OPEN -> ACCEPTED -> RESOLVED).
  */
 object SyncMergeEngine {
   fun merge(local: WorkshopSnapshot, remote: WorkshopSnapshot): MergeReport {
+    var conflictsResolved = 0
+
     var machinesChanged = 0
     val machineMap = local.machines.associateBy { it.id }.toMutableMap()
     for (r in remote.machines) {
       val l = machineMap[r.id]
-      if (l == null || shouldAcceptRemote(l.version, l.updatedAt, r.version, r.updatedAt)) {
+      if (l == null) {
+        machineMap[r.id] = r
+        machinesChanged++
+      } else if (
+        shouldAcceptRemote(
+          l.version,
+          l.updatedAt,
+          r.version,
+          r.updatedAt,
+          "${l.updatedByDeviceId}|${l.status}|${l.completedQty}|${l.scrapQty}",
+          "${r.updatedByDeviceId}|${r.status}|${r.completedQty}|${r.scrapQty}",
+        )
+      ) {
+        if (l.version != r.version || l.updatedAt != r.updatedAt || l != r) conflictsResolved++
         machineMap[r.id] = r
         machinesChanged++
       }
@@ -141,29 +164,57 @@ object SyncMergeEngine {
     val timesheetMap = local.timesheets.associateBy { it.id }.toMutableMap()
     for (r in remote.timesheets) {
       val l = timesheetMap[r.id]
-      if (l == null || shouldAcceptRemote(l.version, l.updatedAt, r.version, r.updatedAt)) {
+      if (l == null) {
         timesheetMap[r.id] = r.copy(synced = true)
         timesheetsChanged++
+      } else {
+        val merged = mergeSingleTimesheet(l, r)
+        if (merged != l.copy(synced = true)) {
+          timesheetMap[r.id] = merged
+          timesheetsChanged++
+          conflictsResolved++
+        } else {
+          timesheetMap[r.id] = merged
+        }
       }
     }
 
     val downtimeMap = local.downtimes.associateBy { it.id }.toMutableMap()
     var eventsAdded = 0
+    var downtimesMerged = 0
     for (r in remote.downtimes) {
       val l = downtimeMap[r.id]
       if (l == null) {
         downtimeMap[r.id] = r.copy(synced = true)
         eventsAdded++
-      } else if (l.endedAt == null && r.endedAt != null) {
-        downtimeMap[r.id] = r.copy(synced = true)
+        downtimesMerged++
+      } else {
+        val merged = mergeSingleDowntime(l, r)
+        val normalizedLocal = l.copy(synced = true)
+        if (merged != normalizedLocal) {
+          downtimesMerged++
+          conflictsResolved++
+        }
+        downtimeMap[r.id] = merged
       }
     }
 
     val defectMap = local.defects.associateBy { it.id }.toMutableMap()
+    var defectsMerged = 0
     for (r in remote.defects) {
-      if (!defectMap.containsKey(r.id)) {
+      val l = defectMap[r.id]
+      if (l == null) {
         defectMap[r.id] = r.copy(synced = true)
         eventsAdded++
+        defectsMerged++
+      } else {
+        val merged = mergeSingleDefect(l, r)
+        val normalizedLocal = l.copy(synced = true)
+        if (merged != normalizedLocal) {
+          defectsMerged++
+          conflictsResolved++
+        }
+        defectMap[r.id] = merged
       }
     }
 
@@ -175,13 +226,36 @@ object SyncMergeEngine {
         eventsAdded++
       } else if (sosRank(r.statusEnum) > sosRank(l.statusEnum)) {
         sosMap[r.id] = r.copy(synced = true)
+        conflictsResolved++
+      } else if (sosRank(r.statusEnum) == sosRank(l.statusEnum)) {
+        val winner =
+          if (
+            (r.resolvedAt ?: 0L) > (l.resolvedAt ?: 0L) ||
+              (r.acceptedAt ?: 0L) > (l.acceptedAt ?: 0L)
+          ) {
+            r.copy(synced = true)
+          } else {
+            l.copy(synced = true)
+          }
+        sosMap[r.id] = winner
       }
     }
 
     val employeeMap = local.employees.associateBy { it.id }.toMutableMap()
     for (r in remote.employees) {
       val l = employeeMap[r.id]
-      if (l == null || r.updatedAt > l.updatedAt) {
+      if (
+        l == null ||
+          shouldAcceptRemote(
+            0L,
+            l.updatedAt,
+            0L,
+            r.updatedAt,
+            "${l.fullName}|${l.role}|${l.shiftType}",
+            "${r.fullName}|${r.role}|${r.shiftType}",
+          )
+      ) {
+        if (l != null && l != r) conflictsResolved++
         employeeMap[r.id] = r
       }
     }
@@ -212,7 +286,20 @@ object SyncMergeEngine {
     val orderMap = local.productionOrders.associateBy { it.id }.toMutableMap()
     for (r in remote.productionOrders) {
       val l = orderMap[r.id]
-      if (l == null || shouldAcceptRemote(l.version, l.updatedAt, r.version, r.updatedAt)) {
+      if (l == null) {
+        orderMap[r.id] = r.copy(synced = true)
+        ordersChanged++
+      } else if (
+        shouldAcceptRemote(
+          l.version,
+          l.updatedAt,
+          r.version,
+          r.updatedAt,
+          "${l.status}|${l.completedQty}|${l.priority}",
+          "${r.status}|${r.completedQty}|${r.priority}",
+        )
+      ) {
+        if (l.copy(synced = true) != r.copy(synced = true)) conflictsResolved++
         orderMap[r.id] = r.copy(synced = true)
         ordersChanged++
       }
@@ -230,7 +317,20 @@ object SyncMergeEngine {
     val inventoryMap = local.inventoryItems.associateBy { it.id }.toMutableMap()
     for (r in remote.inventoryItems) {
       val l = inventoryMap[r.id]
-      if (l == null || shouldAcceptRemote(l.version, l.updatedAt, r.version, r.updatedAt)) {
+      if (l == null) {
+        inventoryMap[r.id] = r.copy(synced = true)
+        inventoryChanged++
+      } else if (
+        shouldAcceptRemote(
+          l.version,
+          l.updatedAt,
+          r.version,
+          r.updatedAt,
+          "${l.quantity}|${l.location}|${l.name}",
+          "${r.quantity}|${r.location}|${r.name}",
+        )
+      ) {
+        if (l.copy(synced = true) != r.copy(synced = true)) conflictsResolved++
         inventoryMap[r.id] = r.copy(synced = true)
         inventoryChanged++
       }
@@ -263,7 +363,18 @@ object SyncMergeEngine {
     val maintMap = local.maintenanceTasks.associateBy { it.id }.toMutableMap()
     for (r in remote.maintenanceTasks) {
       val l = maintMap[r.id]
-      if (l == null || shouldAcceptRemote(l.version, l.updatedAt, r.version, r.updatedAt)) {
+      if (
+        l == null ||
+          shouldAcceptRemote(
+            l.version,
+            l.updatedAt,
+            r.version,
+            r.updatedAt,
+            "${l.lastDoneAt}|${l.lastDoneMotoHours}|${l.title}",
+            "${r.lastDoneAt}|${r.lastDoneMotoHours}|${r.title}",
+          )
+      ) {
+        if (l != null && l.copy(synced = true) != r.copy(synced = true)) conflictsResolved++
         maintMap[r.id] = r.copy(synced = true)
       }
     }
@@ -272,7 +383,20 @@ object SyncMergeEngine {
     val techCardMap = local.techCards.associateBy { it.id }.toMutableMap()
     for (r in remote.techCards) {
       val l = techCardMap[r.id]
-      if (l == null || shouldAcceptRemote(l.version, l.updatedAt, r.version, r.updatedAt)) {
+      if (l == null) {
+        techCardMap[r.id] = r.copy(synced = true)
+        techCardsChanged++
+      } else if (
+        shouldAcceptRemote(
+          l.version,
+          l.updatedAt,
+          r.version,
+          r.updatedAt,
+          "${l.programVersion}|${l.isActiveVersion}|${l.partCode}",
+          "${r.programVersion}|${r.isActiveVersion}|${r.partCode}",
+        )
+      ) {
+        if (l.copy(synced = true) != r.copy(synced = true)) conflictsResolved++
         techCardMap[r.id] = r.copy(synced = true)
         techCardsChanged++
       }
@@ -310,6 +434,99 @@ object SyncMergeEngine {
       ordersMerged = ordersChanged,
       inventoryMerged = inventoryChanged,
       techCardsMerged = techCardsChanged,
+      downtimesMerged = downtimesMerged,
+      defectsMerged = defectsMerged,
+      conflictsResolved = conflictsResolved,
+    )
+  }
+
+  /**
+   * Commutative merge for two versions of the same timesheet entry (`employeeId_dateIso`).
+   */
+  fun mergeSingleTimesheet(local: TimesheetEntryEntity, remote: TimesheetEntryEntity): TimesheetEntryEntity {
+    val winner =
+      if (
+        shouldAcceptRemote(
+          local.version,
+          local.updatedAt,
+          remote.version,
+          remote.updatedAt,
+          "${local.updatedByDeviceId}|${local.actualHours}|${local.overtimeHours}|${local.bonusAmount}|${local.penaltyAmount}|${local.note}",
+          "${remote.updatedByDeviceId}|${remote.actualHours}|${remote.overtimeHours}|${remote.bonusAmount}|${remote.penaltyAmount}|${remote.note}",
+        )
+      ) {
+        remote
+      } else {
+        local
+      }
+    val other = if (winner === remote) local else remote
+    val mergedNote = winner.note.ifBlank { other.note }
+    return winner.copy(note = mergedNote, synced = true)
+  }
+
+  /**
+   * Commutative merge for two versions of the same downtime event UUID:
+   * - Closed always wins over open.
+   * - If both are closed, prefer the later `endedAt`, then larger `durationSec`.
+   * - Preserve non-blank `note` and `operatorName` deterministically.
+   */
+  fun mergeSingleDowntime(local: DowntimeEventEntity, remote: DowntimeEventEntity): DowntimeEventEntity {
+    val lClosed = local.endedAt != null
+    val rClosed = remote.endedAt != null
+    val winner =
+      when {
+        rClosed && !lClosed -> remote
+        lClosed && !rClosed -> local
+        lClosed && rClosed -> {
+          val lEnd = local.endedAt ?: 0L
+          val rEnd = remote.endedAt ?: 0L
+          when {
+            rEnd > lEnd -> remote
+            rEnd < lEnd -> local
+            remote.durationSec > local.durationSec -> remote
+            remote.durationSec < local.durationSec -> local
+            else -> if ("${remote.reasonLabel}|${remote.note}" > "${local.reasonLabel}|${local.note}") remote else local
+          }
+        }
+        else -> {
+          when {
+            remote.startedAt < local.startedAt -> remote
+            remote.startedAt > local.startedAt -> local
+            else -> if ("${remote.reasonLabel}|${remote.note}" > "${local.reasonLabel}|${local.note}") remote else local
+          }
+        }
+      }
+    val other = if (winner === remote) local else remote
+    return winner.copy(
+      note = winner.note.ifBlank { other.note },
+      operatorName = winner.operatorName.ifBlank { other.operatorName },
+      operatorId = winner.operatorId ?: other.operatorId,
+      synced = true,
+    )
+  }
+
+  /**
+   * Commutative merge for two versions of the same defect record UUID:
+   * preserves richer non-blank metadata and latest `createdAt` / higher `qty` tie-breaker.
+   */
+  fun mergeSingleDefect(local: DefectRecordEntity, remote: DefectRecordEntity): DefectRecordEntity {
+    val winner =
+      when {
+        remote.createdAt > local.createdAt -> remote
+        remote.createdAt < local.createdAt -> local
+        remote.qty > local.qty -> remote
+        remote.qty < local.qty -> local
+        else -> if ("${remote.reason}|${remote.note}" > "${local.reason}|${local.note}") remote else local
+      }
+    val other = if (winner === remote) local else remote
+    return winner.copy(
+      note = winner.note.ifBlank { other.note },
+      operationName = winner.operationName.ifBlank { other.operationName },
+      toolRef = winner.toolRef.ifBlank { other.toolRef },
+      photoPath = winner.photoPath.ifBlank { other.photoPath },
+      operatorName = winner.operatorName.ifBlank { other.operatorName },
+      operatorId = winner.operatorId ?: other.operatorId,
+      synced = true,
     )
   }
 
@@ -318,11 +535,15 @@ object SyncMergeEngine {
     localUpdatedAt: Long,
     remoteVersion: Long,
     remoteUpdatedAt: Long,
+    localTieBreaker: String = "",
+    remoteTieBreaker: String = "",
   ): Boolean {
     return when {
       remoteUpdatedAt > localUpdatedAt -> true
       remoteUpdatedAt < localUpdatedAt -> false
-      else -> remoteVersion > localVersion
+      remoteVersion > localVersion -> true
+      remoteVersion < localVersion -> false
+      else -> remoteTieBreaker > localTieBreaker
     }
   }
 

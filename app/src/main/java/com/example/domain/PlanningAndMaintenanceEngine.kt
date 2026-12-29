@@ -191,7 +191,7 @@ object PlanningAndMaintenanceEngine {
    * Computes the countdown to the nearest expected stop for a CNC machine:
    * either end of bar stock or end of the current production series.
    */
-  fun computeNextStop(machine: MachineEntity): NextStopInfo {
+  fun computeNextStop(machine: MachineEntity, nowMillis: Long? = null): NextStopInfo {
     val cycleSec = machine.cycleTimeSec.coerceAtLeast(1).toLong()
     val seriesPartsLeft: Int? =
       if (machine.currentOrder.isBlank() && machine.targetQty <= 0) null
@@ -202,37 +202,57 @@ object PlanningAndMaintenanceEngine {
 
     val reason: NextStopReason
     val remainingParts: Int
-    val progress: Float
+    val baseProgress: Float
     when {
       barPartsLeft != null && seriesPartsLeft != null -> {
         if (barPartsLeft < seriesPartsLeft) {
           reason = NextStopReason.BAR_EMPTY
           remainingParts = barPartsLeft
-          progress = (1f - machine.barFillFraction).coerceIn(0f, 1f)
+          baseProgress = (1f - machine.barFillFraction).coerceIn(0f, 1f)
         } else {
           reason = NextStopReason.SERIES_END
           remainingParts = seriesPartsLeft
-          progress = machine.orderProgressFraction
+          baseProgress = machine.orderProgressFraction
         }
       }
       barPartsLeft != null -> {
         reason = NextStopReason.BAR_EMPTY
         remainingParts = barPartsLeft
-        progress = (1f - machine.barFillFraction).coerceIn(0f, 1f)
+        baseProgress = (1f - machine.barFillFraction).coerceIn(0f, 1f)
       }
       seriesPartsLeft != null -> {
         reason = NextStopReason.SERIES_END
         remainingParts = seriesPartsLeft
-        progress = machine.orderProgressFraction
+        baseProgress = machine.orderProgressFraction
       }
       else -> {
         reason = NextStopReason.NONE
         remainingParts = 0
-        progress = 0f
+        baseProgress = 0f
       }
     }
 
-    val remainingSec = remainingParts.toLong() * cycleSec
+    val baseRemainingSec = remainingParts.toLong() * cycleSec
+    val liveElapsedSec =
+      if (
+        nowMillis != null &&
+          reason != NextStopReason.NONE &&
+          machine.statusEnum == MachineStatus.RUNNING &&
+          machine.lastTickMillis > 0L &&
+          nowMillis > machine.lastTickMillis
+      ) {
+        ((nowMillis - machine.lastTickMillis) / 1000L).coerceAtLeast(0L)
+      } else {
+        0L
+      }
+    val remainingSec = (baseRemainingSec - liveElapsedSec).coerceAtLeast(0L)
+    val progress =
+      if (reason == NextStopReason.NONE || baseRemainingSec <= 0L) {
+        baseProgress
+      } else {
+        val elapsedFraction = (liveElapsedSec.toFloat() / baseRemainingSec.toFloat()).coerceIn(0f, 1f)
+        (baseProgress + (1f - baseProgress) * elapsedFraction).coerceIn(0f, 1f)
+      }
     val isCritical =
       reason != NextStopReason.NONE && (remainingSec <= 3 * 60L || remainingParts <= 2)
     val isUrgent =

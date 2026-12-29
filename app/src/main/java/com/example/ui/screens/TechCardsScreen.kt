@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -152,6 +153,7 @@ fun TechCardsScreen(
   val archiveCount = remember(techCards) { techCards.count { !it.isActiveVersion } }
 
   Scaffold(
+    contentWindowInsets = WindowInsets(0, 0, 0, 0),
     floatingActionButton = {
       if (canEdit) {
         FloatingActionButton(
@@ -212,14 +214,14 @@ fun TechCardsScreen(
         shape = RoundedCornerShape(14.dp),
         modifier =
           Modifier.fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .padding(horizontal = 12.dp, vertical = 4.dp)
             .testTag("tech_card_search_input"),
       )
 
       // Version filter chips
       LazyRow(
-        contentPadding = PaddingValues(horizontal = 16.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
       ) {
         item {
           FilterChip(
@@ -250,7 +252,7 @@ fun TechCardsScreen(
       // Machine filter chips
       if (machines.isNotEmpty()) {
         LazyRow(
-          contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
           horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
           item {
@@ -303,8 +305,8 @@ fun TechCardsScreen(
       } else {
         LazyColumn(
           modifier = Modifier.fillMaxSize(),
-          contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 92.dp),
-          verticalArrangement = Arrangement.spacedBy(12.dp),
+          contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 72.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           items(filteredCards, key = { it.id }) { card ->
             val linkedOrders =

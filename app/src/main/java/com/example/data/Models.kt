@@ -42,6 +42,7 @@ enum class MachineStatus(val labelRu: String, val shortRu: String) {
 enum class UserRole(val labelRu: String) {
   ADMIN("Администратор"),
   OPERATOR("Оператор"),
+  SETTER("Наладчик"),
   QC_INSPECTOR("ОТК"),
   STOREKEEPER("Кладовщик"),
   ACCOUNTANT("Бухгалтер"),
@@ -168,6 +169,27 @@ object DefaultPermissions {
           canViewAllTimesheets = false,
           canEditTimesheet = false,
           canViewAnalytics = false,
+          canExportReports = false,
+          canManageSettings = false,
+        )
+      UserRole.SETTER ->
+        RolePermission(
+          role = role,
+          canViewFloor = true,
+          canViewMachines = true,
+          canControlMachines = true,
+          canControlAllMachines = true,
+          canViewInventory = true,
+          canManageInventory = false,
+          canViewQuality = true,
+          canInspectQuality = false,
+          canReportScrap = true,
+          canUseSos = true,
+          canAcceptSos = true,
+          canViewTimesheet = true,
+          canViewAllTimesheets = false,
+          canEditTimesheet = false,
+          canViewAnalytics = true,
           canExportReports = false,
           canManageSettings = false,
         )

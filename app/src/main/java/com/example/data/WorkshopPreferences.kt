@@ -200,6 +200,12 @@ class WorkshopPreferences(context: Context) {
     prefs.edit().putString(KEY_ALERT_COOLDOWNS_JSON, obj.toString()).apply()
   }
 
+  fun isBrigadeRosterV2Seeded(): Boolean = prefs.getBoolean(KEY_BRIGADE_ROSTER_V2_SEEDED, false)
+
+  fun markBrigadeRosterV2Seeded() {
+    prefs.edit().putBoolean(KEY_BRIGADE_ROSTER_V2_SEEDED, true).apply()
+  }
+
   companion object {
     private const val PREFS_NAME = "cnc_plus_wpa_prefs"
     private const val KEY_DEVICE_ID = "device_id"
@@ -230,5 +236,6 @@ class WorkshopPreferences(context: Context) {
     private const val KEY_LOCAL_SERVER_KEY = "local_server_key"
     private const val KEY_TG_BOT_POLLING = "tg_bot_polling"
     private const val KEY_ALERT_COOLDOWNS_JSON = "alert_cooldowns_json"
+    private const val KEY_BRIGADE_ROSTER_V2_SEEDED = "brigade_roster_v2_seeded"
   }
 }

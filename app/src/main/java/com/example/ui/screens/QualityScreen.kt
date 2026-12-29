@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -127,6 +128,7 @@ fun QualityScreen(
   onSendDefectPhotoTelegram: (DefectRecordEntity) -> Unit,
   onSendInspectionTelegram: (QualityInspectionEntity) -> Unit,
   onBuildQualityCsv: suspend () -> String,
+  nowMillis: Long = System.currentTimeMillis(),
 ) {
   val s = LocalStrings.current
   val uk = s.lang == AppLanguage.UK
@@ -137,8 +139,15 @@ fun QualityScreen(
   var verdictFilter by remember { mutableStateOf(VerdictFilter.ALL) }
   var selectedWorkshop by remember { mutableStateOf<String?>(null) }
   var showAddInspection by remember { mutableStateOf(false) }
+  var preselectedMachineId by remember { mutableStateOf<String?>(null) }
   var showAddDefect by remember { mutableStateOf(false) }
   var previewPhotoPath by remember { mutableStateOf<String?>(null) }
+
+  val runningOtkStatuses =
+    remember(machines, inspections, nowMillis / 1000L, selectedWorkshop) {
+      val all = QualityToleranceEngine.evaluateRunningMachinesOtk(machines, inspections, nowMillis)
+      if (selectedWorkshop == null) all else all.filter { it.machine.workshop == selectedWorkshop }
+    }
 
   val workshops = remember(machines) {
     machines.map { it.workshop.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
@@ -172,14 +181,19 @@ fun QualityScreen(
   val passRatePct = if (inspections.isEmpty()) 100 else ((passCount.toFloat() / inspections.size) * 100).toInt()
 
   Scaffold(
+    contentWindowInsets = WindowInsets(0, 0, 0, 0),
     floatingActionButton = {
       val canCreateCurrent =
         if (mode == QualityTabMode.INSPECTIONS) canInspectQuality else canReportScrap
       if (machines.isNotEmpty() && canCreateCurrent) {
         FloatingActionButton(
           onClick = {
-            if (mode == QualityTabMode.INSPECTIONS) showAddInspection = true
-            else showAddDefect = true
+            if (mode == QualityTabMode.INSPECTIONS) {
+              preselectedMachineId = null
+              showAddInspection = true
+            } else {
+              showAddDefect = true
+            }
           },
           containerColor = if (mode == QualityTabMode.INSPECTIONS) MaterialTheme.colorScheme.primary else StatusAlarm,
           contentColor = Color.White,
@@ -197,7 +211,7 @@ fun QualityScreen(
     Column(modifier = Modifier.fillMaxSize().padding(innerPad)) {
       // Mode toggle + CSV export
       Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
       ) {
@@ -245,7 +259,7 @@ fun QualityScreen(
 
       // KPI Strip
       Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
       ) {
         QualityKpiBox(
@@ -271,7 +285,7 @@ fun QualityScreen(
       if (mode == QualityTabMode.INSPECTIONS) {
         // Verdict + Workshop Filters
         LazyRow(
-          contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
           horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
           item {
@@ -315,9 +329,132 @@ fun QualityScreen(
 
         LazyColumn(
           modifier = Modifier.weight(1f).fillMaxWidth(),
-          contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 88.dp),
+          contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 72.dp),
           verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+          // Running machines live OTK check timers (<1h green, 1–2h amber, >2h or never red)
+          item(key = "otk_running_timers") {
+            IndustrialCard(
+              borderColor =
+                when {
+                  runningOtkStatuses.any { it.level == com.example.domain.OtkTimerLevel.OVERDUE } ->
+                    StatusAlarm.copy(alpha = 0.5f)
+                  runningOtkStatuses.any { it.level == com.example.domain.OtkTimerLevel.WARNING } ->
+                    StatusPaused.copy(alpha = 0.45f)
+                  else -> StatusRunning.copy(alpha = 0.4f)
+                }
+            ) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text(
+                  text =
+                    if (uk) "Верстати в роботі · таймер ОТК (${runningOtkStatuses.size})"
+                    else "Станки в работе · таймер ОТК (${runningOtkStatuses.size})",
+                  style = MaterialTheme.typography.titleSmall,
+                  fontWeight = FontWeight.Bold,
+                  modifier = Modifier.weight(1f),
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                  text = if (uk) "<1г зел · >2г черв" else "<1ч зел · >2ч крас",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+              Spacer(Modifier.height(6.dp))
+              if (runningOtkStatuses.isEmpty()) {
+                Text(
+                  text = if (uk) "Немає запущених верстатів" else "Нет запущенных станков",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              } else {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                  runningOtkStatuses.forEach { st ->
+                    val timerColor =
+                      when (st.level) {
+                        com.example.domain.OtkTimerLevel.OK -> StatusRunning
+                        com.example.domain.OtkTimerLevel.WARNING -> StatusPaused
+                        com.example.domain.OtkTimerLevel.OVERDUE -> StatusAlarm
+                      }
+                    val timerText =
+                      if (st.elapsedSinceCheckSec == null) {
+                        if (uk) "Не перевірявся" else "Не проверялся"
+                      } else {
+                        FormatUtils.formatDurationHms(st.elapsedSinceCheckSec * 1000L)
+                      }
+                    Surface(
+                      onClick = {
+                        if (canInspectQuality) {
+                          preselectedMachineId = st.machine.id
+                          showAddInspection = true
+                        }
+                      },
+                      enabled = canInspectQuality,
+                      shape = RoundedCornerShape(10.dp),
+                      color = timerColor.copy(alpha = 0.12f),
+                      border = androidx.compose.foundation.BorderStroke(1.dp, timerColor.copy(alpha = 0.45f)),
+                      modifier = Modifier.fillMaxWidth().testTag("otk_running_machine_${st.machine.id}"),
+                    ) {
+                      Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                      ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                          Text(
+                            text = "${st.machine.code} · ${st.machine.name}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                          )
+                          Text(
+                            text =
+                              st.machine.currentOrder.ifBlank { st.machine.workshop } +
+                                (st.lastInspectionAtMillis?.let {
+                                  " · ${if (uk) "ост." else "посл."} ${FormatUtils.formatDateTime(it)}"
+                                } ?: ""),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                          )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Column(horizontalAlignment = Alignment.End) {
+                          MonoValue(
+                            text = timerText,
+                            color = timerColor,
+                            fontSizeSp = if (st.elapsedSinceCheckSec == null) 12 else 16,
+                            fontWeight = FontWeight.Bold,
+                          )
+                          Text(
+                            text =
+                              when (st.level) {
+                                com.example.domain.OtkTimerLevel.OK ->
+                                  if (uk) "Норма (<1г)" else "Норма (<1ч)"
+                                com.example.domain.OtkTimerLevel.WARNING ->
+                                  if (uk) "Пора (1–2г)" else "Скоро (1–2ч)"
+                                com.example.domain.OtkTimerLevel.OVERDUE ->
+                                  if (uk) "Прострочено!" else "Просрочено!"
+                              },
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = timerColor,
+                          )
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+
           if (filteredInspections.isEmpty()) {
             item {
               Text(
@@ -453,7 +590,7 @@ fun QualityScreen(
         // Defects Log with operation, tool, photo & Telegram send
         LazyColumn(
           modifier = Modifier.weight(1f).fillMaxWidth(),
-          contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 88.dp),
+          contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 72.dp),
           verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
           if (defects.isEmpty()) {
@@ -572,9 +709,11 @@ fun QualityScreen(
     NewInspectionDialog(
       machines = machines,
       toolSuggestions = toolSuggestions,
+      initialMachineId = preselectedMachineId,
       onDismiss = { showAddInspection = false },
       onSave = { machine, partCode, batchCode, op, tool, measurements, note, photoPath, sendTg ->
         showAddInspection = false
+        preselectedMachineId = null
         onSaveInspection(machine, partCode, batchCode, op, tool, measurements, note, photoPath, sendTg)
       },
     )
@@ -615,6 +754,7 @@ private fun QualityKpiBox(label: String, value: String, color: Color, modifier: 
 private fun NewInspectionDialog(
   machines: List<MachineEntity>,
   toolSuggestions: List<String>,
+  initialMachineId: String? = null,
   onDismiss: () -> Unit,
   onSave: (
     MachineEntity,
@@ -631,7 +771,9 @@ private fun NewInspectionDialog(
   val s = LocalStrings.current
   val uk = s.lang == AppLanguage.UK
   val context = LocalContext.current
-  var selectedMachine by remember { mutableStateOf(machines.first()) }
+  var selectedMachine by remember(initialMachineId) {
+    mutableStateOf(machines.firstOrNull { it.id == initialMachineId } ?: machines.first())
+  }
   var partCode by remember(selectedMachine.id) { mutableStateOf(selectedMachine.currentOrder.ifBlank { "Деталь-01" }) }
   var batchCode by remember { mutableStateOf("П-01") }
   var opName by remember { mutableStateOf(QualityToleranceEngine.operationPresets(s.lang).first()) }

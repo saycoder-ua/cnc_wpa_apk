@@ -735,7 +735,7 @@ class CncCoreLogicTest {
     val opNight = EmployeeEntity(id = "e-night", fullName = "Иванов", role = UserRole.OPERATOR.name, pinHash = "x", hourlyRate = 100.0, shiftType = "SHIFT_12_NIGHT")
     val empMap = listOf(opDay, opNight).associateBy { it.id }
 
-    val dateIso = "2026-12-27"
+    val dateIso = "2026-12-28"
     val ts = TimesheetEntryEntity(id = "e-day_$dateIso", employeeId = "e-day", dateIso = dateIso, shiftTemplateId = "s", shiftLabel = "5/2", plannedHours = 8.0, actualHours = 8.0)
 
     val m1 = MachineEntity(id = "m1", code = "ЧПУ-01", name = "Haas", machineType = "Токарный", workshop = "Цех 1", status = MachineStatus.RUNNING.name, assignedOperatorId = "e-day")
@@ -1385,6 +1385,257 @@ class CncCoreLogicTest {
     assertTrue(htmlUk.contains("121.0 м/г"))
     assertFalse(htmlUk.contains("₽"))
   }
+
+  @Test
+  fun shiftScheduleHelper_resolvesCurrentWorkshopShiftDayNightAndOvernight() {
+    val zone = java.time.ZoneId.systemDefault()
+    val monDayMillis = java.time.LocalDateTime.of(2026, 12, 28, 10, 30).atZone(zone).toInstant().toEpochMilli()
+    val dayShift = com.example.domain.ShiftScheduleHelper.resolveCurrentWorkshopShift(monDayMillis, AppLanguage.RU)
+    assertFalse(dayShift.isNight)
+    assertEquals("Д12", dayShift.shortCode)
+    assertEquals("2026-12-28", dayShift.todayIso)
+    assertEquals("2026-12-28", dayShift.shiftDateIso)
+    assertTrue(dayShift.isWeekdayOfficeHours)
+    assertEquals("См.1 · Д12 · 08–20", dayShift.headerLabel(AppLanguage.RU))
+    assertEquals("Зм.1 · Д12 · 08–20", dayShift.headerLabel(AppLanguage.UK))
+
+    val eveningNightMillis = java.time.LocalDateTime.of(2026, 12, 28, 22, 15).atZone(zone).toInstant().toEpochMilli()
+    val eveningShift = com.example.domain.ShiftScheduleHelper.resolveCurrentWorkshopShift(eveningNightMillis, AppLanguage.RU)
+    assertTrue(eveningShift.isNight)
+    assertEquals("Н12", eveningShift.shortCode)
+    assertEquals("2026-12-28", eveningShift.todayIso)
+    assertEquals("2026-12-28", eveningShift.shiftDateIso)
+    assertFalse(eveningShift.isWeekdayOfficeHours)
+
+    val overnightMillis = java.time.LocalDateTime.of(2026, 12, 29, 2, 0).atZone(zone).toInstant().toEpochMilli()
+    val overnightShift = com.example.domain.ShiftScheduleHelper.resolveCurrentWorkshopShift(overnightMillis, AppLanguage.UK)
+    assertTrue(overnightShift.isNight)
+    assertEquals("Н12", overnightShift.shortCode)
+    assertEquals("2026-12-29", overnightShift.todayIso)
+    assertEquals("2026-12-28", overnightShift.shiftDateIso)
+    assertEquals("Зм.2 · Н12 · 20–08", overnightShift.headerLabel(AppLanguage.UK))
+
+    val sunDayMillis = java.time.LocalDateTime.of(2026, 12, 27, 11, 0).atZone(zone).toInstant().toEpochMilli()
+    val sunDayShift = com.example.domain.ShiftScheduleHelper.resolveCurrentWorkshopShift(sunDayMillis, AppLanguage.RU)
+    assertFalse(sunDayShift.isNight)
+    assertFalse(sunDayShift.isWeekdayOfficeHours)
+  }
+
+  @Test
+  fun shiftScheduleHelper_filtersEmployeesOnShiftWithTimesheetOverride() {
+    val zone = java.time.ZoneId.systemDefault()
+    val empDay = EmployeeEntity(id = "e-day", fullName = "Ковалёв", role = UserRole.OPERATOR.name, pinHash = "x", hourlyRate = 100.0, shiftType = "SHIFT_12_DAY")
+    val empNight = EmployeeEntity(id = "e-night", fullName = "Морозова", role = UserRole.OPERATOR.name, pinHash = "x", hourlyRate = 100.0, shiftType = "SHIFT_12_NIGHT")
+    val empOffice = EmployeeEntity(id = "e-52", fullName = "Соколов", role = UserRole.ADMIN.name, pinHash = "x", hourlyRate = 150.0, shiftType = "SHIFT_5_2")
+    val empInactive = EmployeeEntity(id = "e-off", fullName = "Архив", role = UserRole.OPERATOR.name, pinHash = "x", hourlyRate = 100.0, shiftType = "SHIFT_12_DAY", isActive = false)
+    val all = listOf(empDay, empNight, empOffice, empInactive)
+
+    val monDayShift = com.example.domain.ShiftScheduleHelper.resolveCurrentWorkshopShift(
+      java.time.LocalDateTime.of(2026, 12, 28, 10, 0).atZone(zone).toInstant().toEpochMilli(),
+    )
+    assertEquals(
+      listOf("e-day", "e-52"),
+      com.example.domain.ShiftScheduleHelper.employeesOnShift(all, emptyList(), monDayShift).map { it.id },
+    )
+
+    // Timesheet overrides: e-day moved to night, e-night moved to day on 2026-12-28
+    val tsOverride = listOf(
+      TimesheetEntryEntity(id = "t1", employeeId = "e-day", dateIso = "2026-12-28", shiftTemplateId = "n", shiftLabel = "Н12", plannedHours = 12.0, actualHours = 12.0),
+      TimesheetEntryEntity(id = "t2", employeeId = "e-night", dateIso = "2026-12-28", shiftTemplateId = "d", shiftLabel = "Д12", plannedHours = 12.0, actualHours = 12.0),
+    )
+    assertEquals(
+      listOf("e-night", "e-52"),
+      com.example.domain.ShiftScheduleHelper.employeesOnShift(all, tsOverride, monDayShift).map { it.id },
+    )
+
+    val overnightShift = com.example.domain.ShiftScheduleHelper.resolveCurrentWorkshopShift(
+      java.time.LocalDateTime.of(2026, 12, 29, 3, 0).atZone(zone).toInstant().toEpochMilli(),
+    )
+    // Overnight at 03:00 on Dec 29 matches the Dec 28 night timesheet entry for e-day
+    assertEquals(
+      listOf("e-day"),
+      com.example.domain.ShiftScheduleHelper.employeesOnShift(all, tsOverride, overnightShift).map { it.id },
+    )
+  }
+
+  @Test
+  fun shiftScheduleHelper_fourBrigadeCycleRotatesWithNoGaps() {
+    val anchor = com.example.domain.ShiftScheduleHelper.DEFAULT_CYCLE_ANCHOR
+    val expected = listOf(
+      com.example.domain.BrigadeDayPhase.DAY,
+      com.example.domain.BrigadeDayPhase.NIGHT,
+      com.example.domain.BrigadeDayPhase.RECOVERY,
+      com.example.domain.BrigadeDayPhase.OFF,
+    )
+    for (offset in 0L until 8L) {
+      val date = anchor.plusDays(offset)
+      val summary = com.example.domain.ShiftScheduleHelper.resolveDayScheduleSummary(date, anchor)
+      val rotating = com.example.domain.ShiftBrigade.rotatingBrigades.map { summary[it] }
+      assertEquals(1, rotating.count { it == com.example.domain.BrigadeDayPhase.DAY })
+      assertEquals(1, rotating.count { it == com.example.domain.BrigadeDayPhase.NIGHT })
+      assertEquals(1, rotating.count { it == com.example.domain.BrigadeDayPhase.RECOVERY })
+      assertEquals(1, rotating.count { it == com.example.domain.BrigadeDayPhase.OFF })
+      val officeExpected =
+        if (date.dayOfWeek.value in 1..5) com.example.domain.BrigadeDayPhase.OFFICE_5_2
+        else com.example.domain.BrigadeDayPhase.OFF
+      assertEquals(officeExpected, summary[com.example.domain.ShiftBrigade.SHIFT_5_2])
+    }
+    // Brigade 1 must progress Day → Night → Recovery → Off → Day
+    val b1Cycle = (0L until 4L).map {
+      com.example.domain.ShiftScheduleHelper.resolveBrigadePhase(
+        com.example.domain.ShiftBrigade.BRIGADE_1,
+        anchor.plusDays(it),
+        anchor,
+      )
+    }
+    assertEquals(expected, b1Cycle)
+  }
+
+  @Test
+  fun planningEngine_computeNextStopTicksLiveWithNowMillis() {
+    val t0 = 1_000_000_000L
+    val running = MachineEntity(
+      id = "m-live",
+      code = "ЧПУ-01",
+      name = "Haas",
+      machineType = "Токарный",
+      status = MachineStatus.RUNNING.name,
+      targetQty = 10,
+      completedQty = 5,
+      cycleTimeSec = 60,
+      lastTickMillis = t0,
+      barStockEnabled = false,
+    )
+    val stopAtT0 = com.example.domain.PlanningAndMaintenanceEngine.computeNextStop(running, t0)
+    val stopAtT10 = com.example.domain.PlanningAndMaintenanceEngine.computeNextStop(running, t0 + 10_000L)
+    assertEquals(300L, stopAtT0.remainingSec)
+    assertEquals(290L, stopAtT10.remainingSec)
+    assertTrue(stopAtT10.progressFraction > stopAtT0.progressFraction)
+
+    val paused = running.copy(status = MachineStatus.PAUSED.name)
+    val pausedStop = com.example.domain.PlanningAndMaintenanceEngine.computeNextStop(paused, t0 + 25_000L)
+    assertEquals(300L, pausedStop.remainingSec)
+  }
+
+  @Test
+  fun qualityToleranceEngine_evaluateRunningMachinesOtkSortsAndClassifies() {
+    val now = 10_000_000_000L
+    val mOk = MachineEntity(id = "m-ok", code = "ЧПУ-01", name = "A", machineType = "T", status = MachineStatus.RUNNING.name)
+    val mWarn = MachineEntity(id = "m-warn", code = "ЧПУ-02", name = "B", machineType = "T", status = MachineStatus.RUNNING.name)
+    val mOver = MachineEntity(id = "m-over", code = "ЧПУ-03", name = "C", machineType = "T", status = MachineStatus.RUNNING.name)
+    val mNever = MachineEntity(id = "m-never", code = "ЧПУ-04", name = "D", machineType = "T", status = MachineStatus.RUNNING.name)
+    val mPaused = MachineEntity(id = "m-paused", code = "ЧПУ-05", name = "E", machineType = "T", status = MachineStatus.PAUSED.name)
+
+    val inspections = listOf(
+      com.example.data.QualityInspectionEntity(id = "q1", machineId = "m-ok", machineCode = "ЧПУ-01", workshop = "Ц1", partCode = "P", batchCode = "B", inspectorName = "OTK", verdict = "PASS", measurementsJson = "[]", createdAt = now - 1_800_000L), // 30m -> OK
+      com.example.data.QualityInspectionEntity(id = "q2", machineId = "m-warn", machineCode = "ЧПУ-02", workshop = "Ц1", partCode = "P", batchCode = "B", inspectorName = "OTK", verdict = "PASS", measurementsJson = "[]", createdAt = now - 5_400_000L), // 90m -> WARNING
+      com.example.data.QualityInspectionEntity(id = "q3", machineId = "m-over", machineCode = "ЧПУ-03", workshop = "Ц1", partCode = "P", batchCode = "B", inspectorName = "OTK", verdict = "PASS", measurementsJson = "[]", createdAt = now - 7_500_000L), // 125m -> OVERDUE
+    )
+
+    val res = com.example.domain.QualityToleranceEngine.evaluateRunningMachinesOtk(
+      machines = listOf(mOk, mWarn, mOver, mNever, mPaused),
+      inspections = inspections,
+      nowMillis = now,
+    )
+    assertEquals(listOf("m-never", "m-over", "m-warn", "m-ok"), res.map { it.machine.id })
+    assertEquals(com.example.domain.OtkTimerLevel.OVERDUE, res[0].level)
+    assertEquals(null, res[0].elapsedSinceCheckSec)
+    assertEquals(com.example.domain.OtkTimerLevel.OVERDUE, res[1].level)
+    assertEquals(7_500L, res[1].elapsedSinceCheckSec)
+    assertEquals(com.example.domain.OtkTimerLevel.WARNING, res[2].level)
+    assertEquals(com.example.domain.OtkTimerLevel.OK, res[3].level)
+  }
+
+  @Test
+  fun payrollCalculator_calculateByBrigadeSeparatesOperatorsSettersAndMonth() {
+    val op1 = EmployeeEntity(id = "op1", fullName = "Оператор 1", role = UserRole.OPERATOR.name, pinHash = "x", hourlyRate = 200.0, shiftType = "BRIGADE_1")
+    val set1 = EmployeeEntity(id = "set1", fullName = "Наладчик 1", role = UserRole.SETTER.name, pinHash = "x", hourlyRate = 300.0, shiftType = "BRIGADE_1")
+    val op2 = EmployeeEntity(id = "op2", fullName = "Оператор 2", role = UserRole.OPERATOR.name, pinHash = "x", hourlyRate = 250.0, shiftType = "BRIGADE_2")
+    val admin5 = EmployeeEntity(id = "adm5", fullName = "Админ 5", role = UserRole.ADMIN.name, pinHash = "x", hourlyRate = 400.0, shiftType = "SHIFT_5_2")
+
+    val entries = listOf(
+      TimesheetEntryEntity(id = "op1_2026-12-01", employeeId = "op1", dateIso = "2026-12-01", shiftTemplateId = "s", shiftLabel = "Д12", plannedHours = 12.0, actualHours = 10.0),
+      TimesheetEntryEntity(id = "set1_2026-12-01", employeeId = "set1", dateIso = "2026-12-01", shiftTemplateId = "s", shiftLabel = "Д12", plannedHours = 12.0, actualHours = 8.0),
+      TimesheetEntryEntity(id = "op2_2026-12-01", employeeId = "op2", dateIso = "2026-12-01", shiftTemplateId = "s", shiftLabel = "Н12", plannedHours = 12.0, actualHours = 12.0),
+      TimesheetEntryEntity(id = "adm5_2026-12-01", employeeId = "adm5", dateIso = "2026-12-01", shiftTemplateId = "s", shiftLabel = "5/2", plannedHours = 8.0, actualHours = 8.0),
+      // Previous month entry must be ignored
+      TimesheetEntryEntity(id = "op1_2026-11-30", employeeId = "op1", dateIso = "2026-11-30", shiftTemplateId = "s", shiftLabel = "Д12", plannedHours = 12.0, actualHours = 12.0),
+    )
+
+    val byBrigade = com.example.domain.PayrollCalculator.calculateByBrigade(
+      employees = listOf(op1, set1, op2, admin5),
+      entries = entries,
+      monthPrefix = "2026-12",
+      config = WorkshopConfig(),
+    )
+    assertEquals(5, byBrigade.size)
+
+    val b1 = byBrigade.first { it.brigade == com.example.domain.ShiftBrigade.BRIGADE_1 }
+    assertEquals(2000.0, b1.operatorPay, 0.01)
+    assertEquals(2400.0, b1.setterPay, 0.01)
+    assertEquals(0.0, b1.otherPay, 0.01)
+    assertEquals(1, b1.operatorCount)
+    assertEquals(1, b1.setterCount)
+
+    val b2 = byBrigade.first { it.brigade == com.example.domain.ShiftBrigade.BRIGADE_2 }
+    assertEquals(3000.0, b2.operatorPay, 0.01)
+    assertEquals(0.0, b2.setterPay, 0.01)
+
+    val b5 = byBrigade.first { it.brigade == com.example.domain.ShiftBrigade.SHIFT_5_2 }
+    assertEquals(3200.0, b5.otherPay, 0.01)
+    assertEquals(0.0, b5.operatorAndSetterPay, 0.01)
+  }
+
+  @Test
+  fun syncMergeEngine_mergesDowntimesDefectsTimesheetsCommutatively() {
+    val dtOpen = DowntimeEventEntity(
+      id = "dt-1", machineId = "m1", machineCode = "ЧПУ-01", reasonCode = 2,
+      reasonLabel = "Инструмент", note = "Замена пластины", startedAt = 1000L, endedAt = null, durationSec = 0L, synced = false,
+    )
+    val dtClosed = dtOpen.copy(endedAt = 2200L, durationSec = 1200L, note = "", synced = false)
+
+    val dfBase = DefectRecordEntity(
+      id = "df-1", machineId = "m1", machineCode = "ЧПУ-01", partCode = "A1",
+      qty = 2, reason = "Резьба", note = "", operatorName = "Іван", operationName = "OP-10", toolRef = "", photoPath = "", createdAt = 5000L, synced = false,
+    )
+    val dfEnriched = dfBase.copy(note = "Скол кромки", toolRef = "T04", photoPath = "/tmp/p.jpg", operationName = "", synced = false)
+
+    val tsA = TimesheetEntryEntity(
+      id = "op1_2026-12-01", employeeId = "op1", dateIso = "2026-12-01", shiftTemplateId = "s", shiftLabel = "Д12",
+      plannedHours = 12.0, actualHours = 10.0, note = "Device A", updatedAt = 9000L, updatedByDeviceId = "dev-A", version = 2L, synced = false,
+    )
+    val tsB = tsA.copy(actualHours = 12.0, note = "", updatedByDeviceId = "dev-B", synced = false)
+
+    val snapA = com.example.sync.WorkshopSnapshot(downtimes = listOf(dtOpen), defects = listOf(dfBase), timesheets = listOf(tsA))
+    val snapB = com.example.sync.WorkshopSnapshot(downtimes = listOf(dtClosed), defects = listOf(dfEnriched), timesheets = listOf(tsB))
+
+    val ab = com.example.sync.SyncMergeEngine.merge(snapA, snapB)
+    val ba = com.example.sync.SyncMergeEngine.merge(snapB, snapA)
+
+    // Commutative convergence regardless of sync order
+    assertEquals(ab.snapshot.downtimes, ba.snapshot.downtimes)
+    assertEquals(ab.snapshot.defects, ba.snapshot.defects)
+    assertEquals(ab.snapshot.timesheets, ba.snapshot.timesheets)
+
+    // Downtime closed beats open and preserves non-blank note
+    val mergedDt = ab.snapshot.downtimes.single()
+    assertEquals(2200L, mergedDt.endedAt)
+    assertEquals(1200L, mergedDt.durationSec)
+    assertEquals("Замена пластины", mergedDt.note)
+    assertTrue(mergedDt.synced)
+
+    // Defect fills missing metadata from both copies
+    val mergedDf = ab.snapshot.defects.single()
+    assertEquals("Скол кромки", mergedDf.note)
+    assertEquals("OP-10", mergedDf.operationName)
+    assertEquals("T04", mergedDf.toolRef)
+    assertEquals("/tmp/p.jpg", mergedDf.photoPath)
+
+    // Timesheet tie-break is deterministic (dev-B > dev-A) and preserves note
+    val mergedTs = ab.snapshot.timesheets.single()
+    assertEquals("dev-B", mergedTs.updatedByDeviceId)
+    assertEquals(12.0, mergedTs.actualHours, 0.001)
+    assertEquals("Device A", mergedTs.note)
+    assertTrue(ab.conflictsResolved >= 3)
+  }
 }
-
-

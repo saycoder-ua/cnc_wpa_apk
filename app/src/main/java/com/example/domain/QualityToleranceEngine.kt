@@ -132,4 +132,70 @@ object QualityToleranceEngine {
       }
       .getOrDefault(emptyList())
   }
+
+  /**
+   * Evaluates elapsed time since the last OTK inspection for every currently RUNNING machine:
+   * - < 1 hour (0..3599 s): OK (green)
+   * - 1–2 hours (3600..7200 s): WARNING (amber)
+   * - > 2 hours (> 7200 s) or never checked: OVERDUE (red)
+   * Results are sorted most urgent first (never checked → longest overdue → warning → ok).
+   */
+  fun evaluateRunningMachinesOtk(
+    machines: List<com.example.data.MachineEntity>,
+    inspections: List<com.example.data.QualityInspectionEntity>,
+    nowMillis: Long,
+  ): List<RunningMachineOtkStatus> {
+    val latestByMachine =
+      inspections
+        .groupBy { it.machineId }
+        .mapValues { (_, list) -> list.maxOfOrNull { it.createdAt } }
+    return machines
+      .filter { it.statusEnum == com.example.data.MachineStatus.RUNNING }
+      .map { m ->
+        val lastAt = latestByMachine[m.id]
+        val elapsedSec =
+          if (lastAt == null) null
+          else ((nowMillis - lastAt) / 1000L).coerceAtLeast(0L)
+        val level =
+          when {
+            elapsedSec == null -> OtkTimerLevel.OVERDUE
+            elapsedSec < 3_600L -> OtkTimerLevel.OK
+            elapsedSec <= 7_200L -> OtkTimerLevel.WARNING
+            else -> OtkTimerLevel.OVERDUE
+          }
+        RunningMachineOtkStatus(
+          machine = m,
+          lastInspectionAtMillis = lastAt,
+          elapsedSinceCheckSec = elapsedSec,
+          level = level,
+        )
+      }
+      .sortedWith(
+        compareBy<RunningMachineOtkStatus>(
+          {
+            when (it.level) {
+              OtkTimerLevel.OVERDUE -> 0
+              OtkTimerLevel.WARNING -> 1
+              OtkTimerLevel.OK -> 2
+            }
+          },
+          { if (it.elapsedSinceCheckSec == null) 0 else 1 },
+          { -(it.elapsedSinceCheckSec ?: Long.MAX_VALUE) },
+          { it.machine.code },
+        )
+      )
+  }
 }
+
+enum class OtkTimerLevel {
+  OK,
+  WARNING,
+  OVERDUE,
+}
+
+data class RunningMachineOtkStatus(
+  val machine: com.example.data.MachineEntity,
+  val lastInspectionAtMillis: Long?,
+  val elapsedSinceCheckSec: Long?,
+  val level: OtkTimerLevel,
+)

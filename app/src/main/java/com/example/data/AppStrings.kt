@@ -662,6 +662,7 @@ fun UserRole.localizedLabel(lang: AppLanguage): String =
     when (this) {
       UserRole.ADMIN -> "Адміністратор"
       UserRole.OPERATOR -> "Оператор"
+      UserRole.SETTER -> "Налагоджувальник"
       UserRole.QC_INSPECTOR -> "ОТК"
       UserRole.STOREKEEPER -> "Комірник"
       UserRole.ACCOUNTANT -> "Бухгалтер"

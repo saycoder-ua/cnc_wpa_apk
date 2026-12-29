@@ -148,6 +148,7 @@ fun SettingsScreen(
   localServerStatus: LocalServerStatus = LocalServerStatus(),
   onSetLocalServerEnabled: (Boolean) -> Unit = {},
   onRegenerateLocalServerKey: () -> Unit = {},
+  onSendLocalServerQrTelegram: () -> Unit = {},
   onSetupTelegramMenu: () -> Unit = {},
   onLogout: () -> Unit,
 ) {
@@ -213,8 +214,8 @@ fun SettingsScreen(
 
   LazyColumn(
     modifier = Modifier.fillMaxSize(),
-    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-    verticalArrangement = Arrangement.spacedBy(12.dp),
+    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+    verticalArrangement = Arrangement.spacedBy(8.dp),
   ) {
     // 1. Profile & Theme
     item {
@@ -440,6 +441,13 @@ fun SettingsScreen(
               fontWeight = FontWeight.SemiBold,
               color = MaterialTheme.colorScheme.primary,
             )
+            Text(
+              text =
+                if (uk) "PWA (оффлайн localStorage) доступний у браузері за цією адресою"
+                else "PWA (оффлайн localStorage) доступен в браузере по этому адресу",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
           }
           localServerStatus.errorMessage?.let { err ->
             Spacer(Modifier.height(4.dp))
@@ -489,6 +497,19 @@ fun SettingsScreen(
               Spacer(Modifier.width(4.dp))
               Text(if (uk) "Новий ключ" else "Новый ключ", maxLines = 1)
             }
+          }
+          Spacer(Modifier.height(8.dp))
+          OutlinedButton(
+            onClick = onSendLocalServerQrTelegram,
+            enabled = localServerStatus.isRunning && localServerStatus.lanUrl.isNotBlank(),
+            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("send_local_qr_telegram_btn"),
+          ) {
+            Icon(Icons.Outlined.Send, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(
+              if (uk) "Відправити QR у Telegram" else "Отправить QR в Telegram",
+              maxLines = 1,
+            )
           }
         }
       }
@@ -1069,6 +1090,14 @@ fun SettingsScreen(
               Text(if (uk) "Поділитися" else "Поделиться", maxLines = 1)
             }
           }
+          OutlinedButton(
+            onClick = onSendLocalServerQrTelegram,
+            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("dialog_send_qr_telegram_btn"),
+          ) {
+            Icon(Icons.Outlined.Send, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(if (uk) "Відправити QR у Telegram" else "Отправить QR в Telegram", maxLines = 1)
+          }
         }
       },
       confirmButton = {
@@ -1318,7 +1347,7 @@ private fun EditEmployeeDialog(
             FilterChip(
               selected = selectedBrigade == b,
               onClick = { selectedBrigade = b },
-              label = { Text(b.shortCode) },
+              label = { Text(b.chipLabel(s.lang)) },
             )
           }
         }
