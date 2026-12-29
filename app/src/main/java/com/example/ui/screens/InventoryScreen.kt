@@ -1,8 +1,14 @@
 package com.example.ui.screens
 
+import android.content.Intent
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -17,22 +23,31 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import android.content.Intent
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.AddCircleOutline
+import androidx.compose.material.icons.outlined.Build
+import androidx.compose.material.icons.outlined.Construction
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.FileDownload
+import androidx.compose.material.icons.outlined.FileUpload
+import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Inventory2
 import androidx.compose.material.icons.outlined.Output
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.TableChart
+import androidx.compose.material.icons.outlined.ViewAgenda
+import androidx.compose.material.icons.outlined.ViewList
+import androidx.compose.material.icons.outlined.WaterDrop
+import androidx.compose.material.icons.outlined.Straighten
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -59,6 +74,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import kotlinx.coroutines.launch
@@ -78,6 +94,7 @@ import com.example.data.UserRole
 import com.example.data.localizedLabel
 import com.example.domain.FormatUtils
 import com.example.domain.InventoryCalculator
+import com.example.domain.InventoryCsvCodec
 import com.example.ui.components.BarcodeScannerDialog
 import com.example.ui.components.IndustrialCard
 import com.example.ui.components.MonoValue
@@ -90,6 +107,21 @@ import com.example.ui.theme.StatusRunning
 import java.util.UUID
 
 private enum class InventoryMode { STOCK, MOVEMENTS }
+
+private enum class InventoryViewMode {
+  ICON,
+  LIST,
+  DETAILED;
+
+  fun label(uk: Boolean): String =
+    when (this) {
+      ICON -> if (uk) "Іконка" else "Иконка"
+      LIST -> if (uk) "Список" else "Список"
+      DETAILED -> if (uk) "Детально" else "Подробнее"
+    }
+}
+
+private enum class CsvImportTarget { STOCK, MOVEMENTS }
 
 private enum class InventoryFilterChip {
   ALL,
@@ -134,6 +166,8 @@ fun InventoryScreen(
   ) -> Unit,
   onBuildInventoryCsv: suspend () -> String = { "" },
   onBuildMovementsCsv: suspend () -> String = { "" },
+  onImportInventoryCsv: (String) -> Unit = {},
+  onImportMovementsCsv: (String) -> Unit = {},
 ) {
   val s = LocalStrings.current
   val uk = s.lang == AppLanguage.UK
@@ -143,6 +177,7 @@ fun InventoryScreen(
   val allowManage = isAdmin || canEditStock
 
   var mode by remember { mutableStateOf(InventoryMode.STOCK) }
+  var viewMode by remember { mutableStateOf(InventoryViewMode.DETAILED) }
   var selectedFilter by remember { mutableStateOf(InventoryFilterChip.ALL) }
   var searchQuery by remember { mutableStateOf("") }
 
@@ -151,6 +186,40 @@ fun InventoryScreen(
   var editTarget by remember { mutableStateOf<Pair<InventoryItemEntity, Boolean>?>(null) }
   var deleteTarget by remember { mutableStateOf<InventoryItemEntity?>(null) }
   var showScanner by remember { mutableStateOf(false) }
+  var showCsvDialog by remember { mutableStateOf(false) }
+  var pendingImportTarget by remember { mutableStateOf<CsvImportTarget?>(null) }
+  var pendingSaveCsvContent by remember { mutableStateOf<String?>(null) }
+
+  val openCsvLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+      val target = pendingImportTarget
+      pendingImportTarget = null
+      if (uri != null && target != null) {
+        runCatching {
+          context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+        }.getOrNull()?.let { text ->
+          when (target) {
+            CsvImportTarget.STOCK -> onImportInventoryCsv(text)
+            CsvImportTarget.MOVEMENTS -> onImportMovementsCsv(text)
+          }
+          showCsvDialog = false
+        }
+      }
+    }
+
+  val createCsvLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
+      val content = pendingSaveCsvContent
+      pendingSaveCsvContent = null
+      if (uri != null && content != null) {
+        runCatching {
+          context.contentResolver.openOutputStream(uri)?.use { out ->
+            out.write("\uFEFF".toByteArray(Charsets.UTF_8))
+            out.write(content.toByteArray(Charsets.UTF_8))
+          }
+        }
+      }
+    }
 
   val lowStockCount = remember(items) { items.count { it.isLowStock } }
   val totalBars = remember(items) {
@@ -210,7 +279,7 @@ fun InventoryScreen(
     containerColor = MaterialTheme.colorScheme.background,
   ) { innerPad ->
     Column(modifier = Modifier.fillMaxSize().padding(innerPad)) {
-      // Top Mode Chips + CSV export
+      // Top Mode Chips + CSV Tables button
       Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -233,31 +302,12 @@ fun InventoryScreen(
           )
         }
         IconButton(
-          onClick = {
-            scope.launch {
-              val csv = if (mode == InventoryMode.STOCK) onBuildInventoryCsv() else onBuildMovementsCsv()
-              if (csv.isNotBlank()) {
-                val title =
-                  if (mode == InventoryMode.STOCK) {
-                    if (uk) "Склад залишки CSV" else "Склад остатки CSV"
-                  } else {
-                    if (uk) "Склад рух CSV" else "Склад движения CSV"
-                  }
-                val share =
-                  Intent(Intent.ACTION_SEND).apply {
-                    type = "text/csv"
-                    putExtra(Intent.EXTRA_SUBJECT, "$title · CNC Plus WPA")
-                    putExtra(Intent.EXTRA_TEXT, csv)
-                  }
-                context.startActivity(Intent.createChooser(share, title))
-              }
-            }
-          },
-          modifier = Modifier.testTag("inventory_export_csv_btn"),
+          onClick = { showCsvDialog = true },
+          modifier = Modifier.testTag("inventory_csv_tables_btn"),
         ) {
           Icon(
-            Icons.Outlined.FileDownload,
-            contentDescription = if (uk) "Експорт CSV" else "Экспорт CSV",
+            Icons.Outlined.TableChart,
+            contentDescription = if (uk) "CSV таблиці (завантажити / вивантажити)" else "CSV таблицы (загрузить / выгрузить)",
             tint = MaterialTheme.colorScheme.primary,
           )
         }
@@ -355,9 +405,32 @@ fun InventoryScreen(
           )
         }
 
+        // View Mode Switcher (Icon / List / Detailed) + Category Filter Chips
+        Row(
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          InventoryViewMode.entries.forEach { vmMode ->
+            val icon =
+              when (vmMode) {
+                InventoryViewMode.ICON -> Icons.Outlined.GridView
+                InventoryViewMode.LIST -> Icons.Outlined.ViewList
+                InventoryViewMode.DETAILED -> Icons.Outlined.ViewAgenda
+              }
+            FilterChip(
+              selected = viewMode == vmMode,
+              onClick = { viewMode = vmMode },
+              leadingIcon = { Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp)) },
+              label = { Text(vmMode.label(uk), maxLines = 1) },
+              modifier = Modifier.weight(1f).testTag("inv_view_${vmMode.name.lowercase()}"),
+            )
+          }
+        }
+
         // Category Filter Chips
         LazyRow(
-          contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+          contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
           horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
           items(InventoryFilterChip.entries) { chip ->
@@ -390,19 +463,62 @@ fun InventoryScreen(
         } else {
           LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 88.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 88.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
           ) {
-            items(filteredItems, key = { it.id }) { item ->
-              InventoryItemCard(
-                item = item,
-                isAdmin = isAdmin,
-                allowManage = allowManage,
-                onIssueClick = { issueTarget = item },
-                onReceiptClick = { receiptTarget = item },
-                onEditClick = { editTarget = item to false },
-                onDeleteClick = { deleteTarget = item },
-              )
+            when (viewMode) {
+              InventoryViewMode.ICON -> {
+                val rows = filteredItems.chunked(2)
+                items(rows.size) { rowIdx ->
+                  val pair = rows[rowIdx]
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                  ) {
+                    pair.forEach { item ->
+                      InventoryIconTile(
+                        item = item,
+                        allowManage = allowManage,
+                        onCardClick = {
+                          if (allowManage) editTarget = item to false else issueTarget = item
+                        },
+                        onIssueClick = { issueTarget = item },
+                        onReceiptClick = { receiptTarget = item },
+                        modifier = Modifier.weight(1f),
+                      )
+                    }
+                    if (pair.size == 1) {
+                      Spacer(Modifier.weight(1f))
+                    }
+                  }
+                }
+              }
+              InventoryViewMode.LIST -> {
+                items(filteredItems, key = { it.id }) { item ->
+                  InventoryCompactListRow(
+                    item = item,
+                    allowManage = allowManage,
+                    onCardClick = {
+                      if (allowManage) editTarget = item to false else issueTarget = item
+                    },
+                    onIssueClick = { issueTarget = item },
+                    onReceiptClick = { receiptTarget = item },
+                  )
+                }
+              }
+              InventoryViewMode.DETAILED -> {
+                items(filteredItems, key = { it.id }) { item ->
+                  InventoryItemCard(
+                    item = item,
+                    isAdmin = isAdmin,
+                    allowManage = allowManage,
+                    onIssueClick = { issueTarget = item },
+                    onReceiptClick = { receiptTarget = item },
+                    onEditClick = { editTarget = item to false },
+                    onDeleteClick = { deleteTarget = item },
+                  )
+                }
+              }
             }
           }
         }
@@ -526,6 +642,79 @@ fun InventoryScreen(
       onSave = { updated ->
         editTarget = null
         onSaveItem(updated, isNew)
+      },
+    )
+  }
+
+  if (showCsvDialog) {
+    BackHandler { showCsvDialog = false }
+    InventoryCsvTableDialog(
+      uk = uk,
+      allowManage = allowManage,
+      onDismiss = { showCsvDialog = false },
+      onShareStock = {
+        scope.launch {
+          val csv = onBuildInventoryCsv()
+          if (csv.isNotBlank()) {
+            val title = if (uk) "Склад залишки CSV" else "Склад остатки CSV"
+            val share =
+              Intent(Intent.ACTION_SEND).apply {
+                type = "text/csv"
+                putExtra(Intent.EXTRA_SUBJECT, "$title · CNC Plus WPA")
+                putExtra(Intent.EXTRA_TEXT, csv)
+              }
+            context.startActivity(Intent.createChooser(share, title))
+          }
+        }
+      },
+      onSaveStockFile = {
+        scope.launch {
+          val csv = onBuildInventoryCsv()
+          if (csv.isNotBlank()) {
+            pendingSaveCsvContent = csv
+            createCsvLauncher.launch("cnc_stock_${System.currentTimeMillis() / 1000}.csv")
+          }
+        }
+      },
+      onImportStockFile = {
+        pendingImportTarget = CsvImportTarget.STOCK
+        openCsvLauncher.launch(arrayOf("text/*", "text/csv", "application/csv", "*/*"))
+      },
+      onDownloadStockTemplate = {
+        pendingSaveCsvContent = InventoryCsvCodec.buildInventoryTemplateCsv(s.lang)
+        createCsvLauncher.launch("template_stock.csv")
+      },
+      onShareMovements = {
+        scope.launch {
+          val csv = onBuildMovementsCsv()
+          if (csv.isNotBlank()) {
+            val title = if (uk) "Склад рух CSV" else "Склад движения CSV"
+            val share =
+              Intent(Intent.ACTION_SEND).apply {
+                type = "text/csv"
+                putExtra(Intent.EXTRA_SUBJECT, "$title · CNC Plus WPA")
+                putExtra(Intent.EXTRA_TEXT, csv)
+              }
+            context.startActivity(Intent.createChooser(share, title))
+          }
+        }
+      },
+      onSaveMovementsFile = {
+        scope.launch {
+          val csv = onBuildMovementsCsv()
+          if (csv.isNotBlank()) {
+            pendingSaveCsvContent = csv
+            createCsvLauncher.launch("cnc_movements_${System.currentTimeMillis() / 1000}.csv")
+          }
+        }
+      },
+      onImportMovementsFile = {
+        pendingImportTarget = CsvImportTarget.MOVEMENTS
+        openCsvLauncher.launch(arrayOf("text/*", "text/csv", "application/csv", "*/*"))
+      },
+      onDownloadMovementsTemplate = {
+        pendingSaveCsvContent = InventoryCsvCodec.buildMovementsTemplateCsv(s.lang)
+        createCsvLauncher.launch("template_movements.csv")
       },
     )
   }
@@ -720,6 +909,347 @@ private fun InventoryItemCard(
       }
     }
   }
+}
+
+private fun categoryIconFor(category: InventoryCategory): ImageVector =
+  when (category) {
+    InventoryCategory.BAR_STOCK -> Icons.Outlined.Straighten
+    InventoryCategory.INSERT -> Icons.Outlined.Construction
+    InventoryCategory.END_MILL -> Icons.Outlined.Build
+    InventoryCategory.DRILL -> Icons.Outlined.Build
+    InventoryCategory.COOLANT -> Icons.Outlined.WaterDrop
+    InventoryCategory.OTHER -> Icons.Outlined.Inventory2
+  }
+
+@Composable
+private fun InventoryIconTile(
+  item: InventoryItemEntity,
+  allowManage: Boolean,
+  onCardClick: () -> Unit,
+  onIssueClick: () -> Unit,
+  onReceiptClick: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val statusColor =
+    when {
+      item.isEmpty -> StatusAlarm
+      item.isLowStock -> StatusPaused
+      else -> StatusRunning
+    }
+  IndustrialCard(
+    modifier = modifier.clickable(onClick = onCardClick).testTag("inv_icon_tile_${item.id}"),
+    borderColor = if (item.isLowStock) statusColor.copy(alpha = 0.65f) else null,
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = statusColor.copy(alpha = 0.14f),
+        modifier = Modifier.size(36.dp),
+      ) {
+        Box(contentAlignment = Alignment.Center) {
+          Icon(
+            imageVector = categoryIconFor(item.categoryEnum),
+            contentDescription = null,
+            tint = statusColor,
+            modifier = Modifier.size(20.dp),
+          )
+        }
+      }
+      MonoValue(
+        text = "${InventoryCalculator.formatQty(item.quantity)} ${item.unit}",
+        color = statusColor,
+        fontSizeSp = 15,
+        fontWeight = FontWeight.Bold,
+      )
+    }
+    Spacer(Modifier.height(8.dp))
+    Text(
+      text = item.name,
+      style = MaterialTheme.typography.titleSmall,
+      fontWeight = FontWeight.Bold,
+      maxLines = 2,
+      overflow = TextOverflow.Ellipsis,
+    )
+    if (item.sku.isNotBlank()) {
+      Text(
+        text = item.sku,
+        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+        color = MaterialTheme.colorScheme.primary,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+    }
+    Spacer(Modifier.height(6.dp))
+    LinearProgressIndicator(
+      progress = { item.stockFraction },
+      modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(99.dp)),
+      color = statusColor,
+      trackColor = MaterialTheme.colorScheme.surfaceVariant,
+      strokeCap = StrokeCap.Round,
+    )
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.End,
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      IconButton(
+        onClick = onIssueClick,
+        enabled = !item.isEmpty,
+        modifier = Modifier.testTag("inv_tile_issue_${item.id}"),
+      ) {
+        Icon(
+          Icons.Outlined.Output,
+          contentDescription = LocalStrings.current.let { if (it.lang == AppLanguage.UK) "Видати" else "Выдать" },
+          tint = if (!item.isEmpty) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+          modifier = Modifier.size(18.dp),
+        )
+      }
+      if (allowManage) {
+        IconButton(
+          onClick = onReceiptClick,
+          modifier = Modifier.testTag("inv_tile_receipt_${item.id}"),
+        ) {
+          Icon(
+            Icons.Outlined.AddCircleOutline,
+            contentDescription = LocalStrings.current.let { if (it.lang == AppLanguage.UK) "Прихід" else "Приход" },
+            tint = StatusRunning,
+            modifier = Modifier.size(18.dp),
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun InventoryCompactListRow(
+  item: InventoryItemEntity,
+  allowManage: Boolean,
+  onCardClick: () -> Unit,
+  onIssueClick: () -> Unit,
+  onReceiptClick: () -> Unit,
+) {
+  val s = LocalStrings.current
+  val uk = s.lang == AppLanguage.UK
+  val statusColor =
+    when {
+      item.isEmpty -> StatusAlarm
+      item.isLowStock -> StatusPaused
+      else -> StatusRunning
+    }
+  Surface(
+    modifier = Modifier.fillMaxWidth().clickable(onClick = onCardClick).testTag("inv_list_row_${item.id}"),
+    shape = RoundedCornerShape(12.dp),
+    color = MaterialTheme.colorScheme.surfaceContainer,
+    border = BorderStroke(1.dp, if (item.isLowStock) statusColor.copy(alpha = 0.55f) else LocalCncColors.current.cardBorder),
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Box(modifier = Modifier.size(10.dp).clip(CircleShape).background(statusColor))
+      Column(modifier = Modifier.weight(1f)) {
+        Text(
+          text = item.name,
+          style = MaterialTheme.typography.bodyMedium,
+          fontWeight = FontWeight.SemiBold,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+          text = listOfNotNull(
+            item.sku.takeIf { it.isNotBlank() },
+            item.categoryEnum.localizedLabel(s.lang),
+            item.location.takeIf { it.isNotBlank() },
+          ).joinToString(" · "),
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+      Column(horizontalAlignment = Alignment.End) {
+        MonoValue(
+          text = "${InventoryCalculator.formatQty(item.quantity)} ${item.unit}",
+          color = statusColor,
+          fontSizeSp = 14,
+          fontWeight = FontWeight.Bold,
+        )
+        Text(
+          text = "${if (uk) "мін" else "мин"} ${InventoryCalculator.formatQty(item.minQuantity)}",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+      IconButton(
+        onClick = onIssueClick,
+        enabled = !item.isEmpty,
+        modifier = Modifier.testTag("inv_list_issue_${item.id}"),
+      ) {
+        Icon(
+          Icons.Outlined.Output,
+          contentDescription = if (uk) "Видати" else "Выдать",
+          tint = if (!item.isEmpty) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+      if (allowManage) {
+        IconButton(
+          onClick = onReceiptClick,
+          modifier = Modifier.testTag("inv_list_receipt_${item.id}"),
+        ) {
+          Icon(
+            Icons.Outlined.AddCircleOutline,
+            contentDescription = if (uk) "Прихід" else "Приход",
+            tint = StatusRunning,
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun InventoryCsvTableDialog(
+  uk: Boolean,
+  allowManage: Boolean,
+  onDismiss: () -> Unit,
+  onShareStock: () -> Unit,
+  onSaveStockFile: () -> Unit,
+  onImportStockFile: () -> Unit,
+  onDownloadStockTemplate: () -> Unit,
+  onShareMovements: () -> Unit,
+  onSaveMovementsFile: () -> Unit,
+  onImportMovementsFile: () -> Unit,
+  onDownloadMovementsTemplate: () -> Unit,
+) {
+  val s = LocalStrings.current
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    icon = { Icon(Icons.Outlined.TableChart, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+    title = { Text(if (uk) "CSV-таблиці складу" else "CSV-таблицы склада") },
+    text = {
+      Column(
+        modifier = Modifier.verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        Text(
+          text =
+            if (uk) "Завантаження та вивантаження таблиць (роздільник `;` або `,`, UTF-8 для Excel / Google Таблиць)."
+            else "Загрузка и выгрузка таблиц (разделитель `;` или `,`, UTF-8 для Excel / Google Таблиц).",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        // Section 1: General Warehouse Stock
+        Surface(
+          shape = RoundedCornerShape(12.dp),
+          color = MaterialTheme.colorScheme.surfaceContainer,
+          border = BorderStroke(1.dp, LocalCncColors.current.cardBorder),
+        ) {
+          Column(modifier = Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+              text = if (uk) "Загальні залишки складу" else "Общие остатки склада",
+              style = MaterialTheme.typography.titleSmall,
+              fontWeight = FontWeight.Bold,
+            )
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+              OutlinedButton(
+                onClick = onSaveStockFile,
+                modifier = Modifier.weight(1f).height(48.dp).testTag("csv_save_stock_btn"),
+                contentPadding = PaddingValues(horizontal = 8.dp),
+              ) {
+                Icon(Icons.Outlined.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(if (uk) "Файл" else "Файл", maxLines = 1)
+              }
+              OutlinedButton(
+                onClick = onShareStock,
+                modifier = Modifier.weight(1f).height(48.dp).testTag("csv_share_stock_btn"),
+                contentPadding = PaddingValues(horizontal = 8.dp),
+              ) {
+                Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(s.share, maxLines = 1)
+              }
+            }
+            if (allowManage) {
+              Button(
+                onClick = onImportStockFile,
+                modifier = Modifier.fillMaxWidth().height(48.dp).testTag("csv_import_stock_btn"),
+              ) {
+                Icon(Icons.Outlined.FileUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(if (uk) "Завантажити залишки (CSV)" else "Загрузить остатки (CSV)")
+              }
+              TextButton(
+                onClick = onDownloadStockTemplate,
+                modifier = Modifier.fillMaxWidth().testTag("csv_template_stock_btn"),
+              ) {
+                Text(if (uk) "Зберегти шаблон залишків" else "Сохранить шаблон остатков")
+              }
+            }
+          }
+        }
+
+        // Section 2: Receipts & Issues (Приход / Расход)
+        Surface(
+          shape = RoundedCornerShape(12.dp),
+          color = MaterialTheme.colorScheme.surfaceContainer,
+          border = BorderStroke(1.dp, LocalCncColors.current.cardBorder),
+        ) {
+          Column(modifier = Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+              text = if (uk) "Прихід / Витрата товару" else "Приход / Расход товара",
+              style = MaterialTheme.typography.titleSmall,
+              fontWeight = FontWeight.Bold,
+            )
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+              OutlinedButton(
+                onClick = onSaveMovementsFile,
+                modifier = Modifier.weight(1f).height(48.dp).testTag("csv_save_movements_btn"),
+                contentPadding = PaddingValues(horizontal = 8.dp),
+              ) {
+                Icon(Icons.Outlined.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(if (uk) "Файл" else "Файл", maxLines = 1)
+              }
+              OutlinedButton(
+                onClick = onShareMovements,
+                modifier = Modifier.weight(1f).height(48.dp).testTag("csv_share_movements_btn"),
+                contentPadding = PaddingValues(horizontal = 8.dp),
+              ) {
+                Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(s.share, maxLines = 1)
+              }
+            }
+            if (allowManage) {
+              Button(
+                onClick = onImportMovementsFile,
+                modifier = Modifier.fillMaxWidth().height(48.dp).testTag("csv_import_movements_btn"),
+              ) {
+                Icon(Icons.Outlined.FileUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(if (uk) "Завантажити прихід/витрату (CSV)" else "Загрузить приход/расход (CSV)")
+              }
+              TextButton(
+                onClick = onDownloadMovementsTemplate,
+                modifier = Modifier.fillMaxWidth().testTag("csv_template_movements_btn"),
+              ) {
+                Text(if (uk) "Зберегти шаблон руху" else "Сохранить шаблон прихода/расхода")
+              }
+            }
+          }
+        }
+      }
+    },
+    confirmButton = { TextButton(onClick = onDismiss) { Text(s.close) } },
+  )
 }
 
 @Composable

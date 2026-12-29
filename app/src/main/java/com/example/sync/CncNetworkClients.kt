@@ -133,10 +133,15 @@ data class TelegramUpdate(
   val senderUserId: String,
   val senderName: String,
   val text: String,
+  val messageId: Long = 0L,
+  val callbackQueryId: String = "",
+  val callbackData: String = "",
+  val isCallback: Boolean = false,
 )
 
 /**
- * Direct Telegram Bot API client for rich HTML alerts, command menu, and remote control polling.
+ * Direct Telegram Bot API client for rich HTML alerts, inline quick-navigation keyboards,
+ * callback_query handling, command menu, and remote control polling.
  * Tokens are supplied by the user in Settings and never hardcoded or logged.
  */
 object TelegramBotClient {
@@ -180,6 +185,7 @@ object TelegramBotClient {
                   .put("chat_id", cleanChatId)
                   .put("text", text.replace(Regex("<[^>]+>"), ""))
                   .put("disable_web_page_preview", true)
+                  .apply { if (replyMarkupJson != null) put("reply_markup", replyMarkupJson) }
                   .toString()
               val retryReq =
                 Request.Builder()
@@ -198,6 +204,85 @@ object TelegramBotClient {
       }
     }
 
+  suspend fun editMessageText(
+    botToken: String,
+    chatId: String,
+    messageId: Long,
+    text: String,
+    htmlMode: Boolean = true,
+    replyMarkupJson: JSONObject? = null,
+  ): NetworkResult<String> =
+    withContext(Dispatchers.IO) {
+      val cleanToken = botToken.trim()
+      val cleanChatId = chatId.trim()
+      if (cleanToken.isEmpty() || cleanChatId.isEmpty() || messageId <= 0L) {
+        return@withContext sendMessage(cleanToken, cleanChatId, text, htmlMode, replyMarkupJson)
+      }
+      val body =
+        JSONObject()
+          .put("chat_id", cleanChatId)
+          .put("message_id", messageId)
+          .put("text", text)
+          .put("disable_web_page_preview", true)
+          .apply {
+            if (htmlMode) put("parse_mode", "HTML")
+            if (replyMarkupJson != null) put("reply_markup", replyMarkupJson)
+          }
+          .toString()
+      val request =
+        Request.Builder()
+          .url("https://api.telegram.org/bot$cleanToken/editMessageText")
+          .post(body.toRequestBody(WorkshopHttpClient.jsonMediaType))
+          .build()
+      try {
+        WorkshopHttpClient.client.newCall(request).execute().use { resp ->
+          val respText = resp.body?.string().orEmpty()
+          if (resp.isSuccessful || respText.contains("message is not modified", ignoreCase = true)) {
+            NetworkResult.Success("Оновлено")
+          } else {
+            // Fallback to new message if message can no longer be edited
+            sendMessage(cleanToken, cleanChatId, text, htmlMode, replyMarkupJson)
+          }
+        }
+      } catch (e: IOException) {
+        NetworkResult.Error("Немає зв'язку з Telegram API: ${e.localizedMessage ?: "помилка мережі"}")
+      }
+    }
+
+  suspend fun answerCallbackQuery(
+    botToken: String,
+    callbackQueryId: String,
+    text: String = "",
+    showAlert: Boolean = false,
+  ): NetworkResult<String> =
+    withContext(Dispatchers.IO) {
+      val cleanToken = botToken.trim()
+      if (cleanToken.isEmpty() || callbackQueryId.isBlank()) {
+        return@withContext NetworkResult.Success("")
+      }
+      val body =
+        JSONObject()
+          .put("callback_query_id", callbackQueryId)
+          .apply {
+            if (text.isNotBlank()) put("text", text.take(190))
+            if (showAlert) put("show_alert", true)
+          }
+          .toString()
+      val request =
+        Request.Builder()
+          .url("https://api.telegram.org/bot$cleanToken/answerCallbackQuery")
+          .post(body.toRequestBody(WorkshopHttpClient.jsonMediaType))
+          .build()
+      try {
+        WorkshopHttpClient.client.newCall(request).execute().use { resp ->
+          if (resp.isSuccessful) NetworkResult.Success("OK")
+          else NetworkResult.Error("HTTP ${resp.code}")
+        }
+      } catch (e: IOException) {
+        NetworkResult.Error(e.localizedMessage ?: "Network error")
+      }
+    }
+
   suspend fun getUpdates(
     botToken: String,
     offset: Long,
@@ -206,7 +291,7 @@ object TelegramBotClient {
       val cleanToken = botToken.trim()
       if (cleanToken.isEmpty()) return@withContext NetworkResult.Success(emptyList())
       val url =
-        "https://api.telegram.org/bot$cleanToken/getUpdates?timeout=0&limit=20&offset=$offset&allowed_updates=%5B%22message%22%5D"
+        "https://api.telegram.org/bot$cleanToken/getUpdates?timeout=0&limit=20&offset=$offset&allowed_updates=%5B%22message%22%2C%22callback_query%22%5D"
       val request = Request.Builder().url(url).get().build()
       try {
         WorkshopHttpClient.client.newCall(request).execute().use { resp ->
@@ -222,6 +307,32 @@ object TelegramBotClient {
           for (i in 0 until arr.length()) {
             val u = arr.optJSONObject(i) ?: continue
             val updateId = u.optLong("update_id", 0L)
+
+            val cq = u.optJSONObject("callback_query")
+            if (cq != null) {
+              val cqId = cq.optString("id")
+              val data = cq.optString("data").trim()
+              val from = cq.optJSONObject("from")
+              val msg = cq.optJSONObject("message")
+              val chatId = msg?.optJSONObject("chat")?.optLong("id")?.toString().orEmpty()
+              val messageId = msg?.optLong("message_id", 0L) ?: 0L
+              if (data.isNotEmpty() && chatId.isNotEmpty()) {
+                list +=
+                  TelegramUpdate(
+                    updateId = updateId,
+                    chatId = chatId,
+                    senderUserId = from?.optLong("id")?.toString().orEmpty(),
+                    senderName = formatSenderName(from),
+                    text = data,
+                    messageId = messageId,
+                    callbackQueryId = cqId,
+                    callbackData = data,
+                    isCallback = true,
+                  )
+              }
+              continue
+            }
+
             val msg = u.optJSONObject("message") ?: continue
             val text = msg.optString("text").trim()
             if (text.isEmpty()) continue
@@ -232,12 +343,9 @@ object TelegramBotClient {
                 updateId = updateId,
                 chatId = chat.optLong("id").toString(),
                 senderUserId = from?.optLong("id")?.toString().orEmpty(),
-                senderName =
-                  listOfNotNull(
-                    from?.optString("first_name")?.takeIf { it.isNotBlank() },
-                    from?.optString("last_name")?.takeIf { it.isNotBlank() },
-                  ).joinToString(" ").ifBlank { from?.optString("username").orEmpty() },
+                senderName = formatSenderName(from),
                 text = text,
+                messageId = msg.optLong("message_id", 0L),
               )
           }
           NetworkResult.Success(list)
@@ -246,6 +354,12 @@ object TelegramBotClient {
         NetworkResult.Error(e.localizedMessage ?: "Помилка опитування Telegram")
       }
     }
+
+  private fun formatSenderName(from: JSONObject?): String =
+    listOfNotNull(
+      from?.optString("first_name")?.takeIf { it.isNotBlank() },
+      from?.optString("last_name")?.takeIf { it.isNotBlank() },
+    ).joinToString(" ").ifBlank { from?.optString("username").orEmpty() }
 
   suspend fun setMyCommands(botToken: String, commands: List<Pair<String, String>>): NetworkResult<String> =
     withContext(Dispatchers.IO) {

@@ -7,6 +7,7 @@ import com.example.data.EmployeeEntity
 import com.example.data.InventoryItemEntity
 import com.example.data.InventoryMovementEntity
 import com.example.data.MachineEntity
+import com.example.data.MaintenanceTaskEntity
 import com.example.data.ProductionOrderEntity
 import com.example.data.QualityInspectionEntity
 import com.example.data.RegistrationRequestEntity
@@ -15,6 +16,7 @@ import com.example.data.ShiftHandoverEntity
 import com.example.data.ShiftTemplateEntity
 import com.example.data.SosAlertEntity
 import com.example.data.SosStatus
+import com.example.data.TechCardEntity
 import com.example.data.TimesheetEntryEntity
 
 /**
@@ -38,6 +40,8 @@ data class WorkshopSnapshot(
   val inventoryMovements: List<InventoryMovementEntity> = emptyList(),
   val shiftChecklists: List<ShiftChecklistEntity> = emptyList(),
   val qualityInspections: List<QualityInspectionEntity> = emptyList(),
+  val maintenanceTasks: List<MaintenanceTaskEntity> = emptyList(),
+  val techCards: List<TechCardEntity> = emptyList(),
 )
 
 data class MergeReport(
@@ -47,6 +51,7 @@ data class MergeReport(
   val eventsAdded: Int,
   val ordersMerged: Int = 0,
   val inventoryMerged: Int = 0,
+  val techCardsMerged: Int = 0,
 )
 
 data class PendingSyncSummary(
@@ -60,6 +65,8 @@ data class PendingSyncSummary(
   val inventoryMovements: Int = 0,
   val shiftChecklists: Int = 0,
   val qualityInspections: Int = 0,
+  val maintenanceTasks: Int = 0,
+  val techCards: Int = 0,
   val auditLogs: Int = 0,
 ) {
   val total: Int
@@ -74,6 +81,8 @@ data class PendingSyncSummary(
         inventoryMovements +
         shiftChecklists +
         qualityInspections +
+        maintenanceTasks +
+        techCards +
         auditLogs
 
   companion object {
@@ -88,6 +97,8 @@ data class PendingSyncSummary(
       inventoryMovements: List<InventoryMovementEntity> = emptyList(),
       shiftChecklists: List<ShiftChecklistEntity> = emptyList(),
       qualityInspections: List<QualityInspectionEntity> = emptyList(),
+      maintenanceTasks: List<MaintenanceTaskEntity> = emptyList(),
+      techCards: List<TechCardEntity> = emptyList(),
       auditLogs: List<AuditLogEntity> = emptyList(),
     ): PendingSyncSummary =
       PendingSyncSummary(
@@ -101,6 +112,8 @@ data class PendingSyncSummary(
         inventoryMovements = inventoryMovements.count { !it.synced },
         shiftChecklists = shiftChecklists.count { !it.synced },
         qualityInspections = qualityInspections.count { !it.synced },
+        maintenanceTasks = maintenanceTasks.count { !it.synced },
+        techCards = techCards.count { !it.synced },
         auditLogs = auditLogs.count { !it.synced },
       )
   }
@@ -247,6 +260,24 @@ object SyncMergeEngine {
       }
     }
 
+    val maintMap = local.maintenanceTasks.associateBy { it.id }.toMutableMap()
+    for (r in remote.maintenanceTasks) {
+      val l = maintMap[r.id]
+      if (l == null || shouldAcceptRemote(l.version, l.updatedAt, r.version, r.updatedAt)) {
+        maintMap[r.id] = r.copy(synced = true)
+      }
+    }
+
+    var techCardsChanged = 0
+    val techCardMap = local.techCards.associateBy { it.id }.toMutableMap()
+    for (r in remote.techCards) {
+      val l = techCardMap[r.id]
+      if (l == null || shouldAcceptRemote(l.version, l.updatedAt, r.version, r.updatedAt)) {
+        techCardMap[r.id] = r.copy(synced = true)
+        techCardsChanged++
+      }
+    }
+
     return MergeReport(
       snapshot =
         WorkshopSnapshot(
@@ -265,12 +296,20 @@ object SyncMergeEngine {
           inventoryMovements = movementMap.values.sortedByDescending { it.createdAt },
           shiftChecklists = checklistMap.values.sortedByDescending { it.createdAt },
           qualityInspections = qualityMap.values.sortedByDescending { it.createdAt },
+          maintenanceTasks = maintMap.values.sortedWith(compareBy({ it.machineCode }, { it.title })),
+          techCards =
+            techCardMap.values.sortedWith(
+              compareBy<TechCardEntity> { it.partCode }
+                .thenByDescending { it.isActiveVersion }
+                .thenByDescending { it.updatedAt }
+            ),
         ),
       machinesMerged = machinesChanged,
       timesheetsMerged = timesheetsChanged,
       eventsAdded = eventsAdded,
       ordersMerged = ordersChanged,
       inventoryMerged = inventoryChanged,
+      techCardsMerged = techCardsChanged,
     )
   }
 

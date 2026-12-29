@@ -106,6 +106,12 @@ class MonitoringForegroundService : Service() {
             timesheets = db.timesheetDao().getAll(),
             registrations = db.registrationDao().getAll(),
             auditLogs = db.auditDao().getRecent(200),
+            productionOrders = db.productionOrderDao().getAll(),
+            inventoryItems = db.inventoryDao().getAllItems(),
+            inventoryMovements = db.inventoryDao().getAllMovements(),
+            qualityInspections = db.qualityInspectionDao().getAll(),
+            maintenanceTasks = db.maintenanceDao().getAll(),
+            techCards = db.techCardDao().getAll(),
           )
         when (val res = CncServerClient.sync(cfg.serverUrl, cfg.serverKey, local, cfg.deviceId)) {
           is NetworkResult.Success -> {
@@ -115,6 +121,12 @@ class MonitoringForegroundService : Service() {
             if (merged.defects.isNotEmpty()) db.defectDao().upsertAll(merged.defects)
             if (merged.sosAlerts.isNotEmpty()) db.sosDao().upsertAll(merged.sosAlerts)
             if (merged.timesheets.isNotEmpty()) db.timesheetDao().upsertAll(merged.timesheets)
+            if (merged.productionOrders.isNotEmpty()) db.productionOrderDao().upsertAll(merged.productionOrders)
+            if (merged.inventoryItems.isNotEmpty()) db.inventoryDao().upsertAllItems(merged.inventoryItems)
+            if (merged.inventoryMovements.isNotEmpty()) db.inventoryDao().insertAllMovements(merged.inventoryMovements)
+            if (merged.qualityInspections.isNotEmpty()) db.qualityInspectionDao().upsertAll(merged.qualityInspections)
+            if (merged.maintenanceTasks.isNotEmpty()) db.maintenanceDao().upsertAll(merged.maintenanceTasks)
+            if (merged.techCards.isNotEmpty()) db.techCardDao().upsertAll(merged.techCards)
             prefs.saveConfig(cfg.copy(lastSyncAt = System.currentTimeMillis()))
           }
           is NetworkResult.Error -> {
@@ -156,6 +168,11 @@ class MonitoringForegroundService : Service() {
           CncNotificationHelper.showDowntimeAlert(applicationContext, m.id.hashCode(), title, "${m.name} · $reason")
         }
         lastMachineStatusMap[m.id] = m.status
+      }
+
+      // Check cutting tool remaining life (<10%) and moto-hour maintenance alerts
+      runCatching {
+        ToolAndMaintenanceAlertCoordinator.checkAndDispatch(applicationContext, db, prefs, now)
       }
 
       val stoppedCount = machines.count { it.statusEnum == MachineStatus.ALARM || it.statusEnum == MachineStatus.PAUSED }

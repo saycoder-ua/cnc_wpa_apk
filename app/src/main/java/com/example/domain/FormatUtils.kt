@@ -56,6 +56,8 @@ object FormatUtils {
 
   fun formatTime(millis: Long): String = if (millis <= 0L) "—" else timeFormat.format(Date(millis))
 
+  fun formatTimeShort(millis: Long): String = formatTime(millis)
+
   fun formatTimeSec(millis: Long): String = if (millis <= 0L) "—" else timeSecFormat.format(Date(millis))
 
   fun formatDateTime(millis: Long): String = if (millis <= 0L) "—" else dateTimeFormat.format(Date(millis))

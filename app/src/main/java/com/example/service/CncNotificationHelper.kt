@@ -25,6 +25,7 @@ object CncNotificationHelper {
   const val CHANNEL_SOS = "cnc_sos_urgent"
   const val CHANNEL_DOWNTIME = "cnc_downtime_alerts"
   const val CHANNEL_INVENTORY = "cnc_inventory_alerts"
+  const val CHANNEL_MAINTENANCE = "cnc_tool_maintenance_alerts"
   const val CHANNEL_SERVICE = "cnc_monitor_service"
   const val SERVICE_NOTIFICATION_ID = 4100
 
@@ -66,6 +67,15 @@ object CncNotificationHelper {
         setSound(alarmSound, audioAttrs)
       }
 
+    val maintenanceChannel =
+      NotificationChannel(CHANNEL_MAINTENANCE, "Ресурс інструменту та ТО", NotificationManager.IMPORTANCE_HIGH).apply {
+        description = "Автосповіщення при залишку ресурсу інструменту < 10% та наближенні ТО"
+        enableVibration(true)
+        vibrationPattern = downtimeVibrationPattern
+        setSound(alarmSound, audioAttrs)
+        enableLights(true)
+      }
+
     val serviceChannel =
       NotificationChannel(CHANNEL_SERVICE, "Фоновий моніторинг", NotificationManager.IMPORTANCE_LOW).apply {
         description = "Постійний статус фонової синхронізації CNC Plus WPA"
@@ -75,6 +85,7 @@ object CncNotificationHelper {
     nm.createNotificationChannel(sosChannel)
     nm.createNotificationChannel(downtimeChannel)
     nm.createNotificationChannel(inventoryChannel)
+    nm.createNotificationChannel(maintenanceChannel)
     nm.createNotificationChannel(serviceChannel)
   }
 
@@ -105,7 +116,7 @@ object CncNotificationHelper {
       )
 
     return NotificationCompat.Builder(context, CHANNEL_SERVICE)
-      .setSmallIcon(R.mipmap.ic_launcher)
+      .setSmallIcon(R.drawable.ic_stat_cnc)
       .setContentTitle("CNC Plus WPA")
       .setContentText(statusText)
       .setOngoing(true)
@@ -134,7 +145,7 @@ object CncNotificationHelper {
       )
     val notification =
       NotificationCompat.Builder(context, CHANNEL_SOS)
-        .setSmallIcon(R.mipmap.ic_launcher)
+        .setSmallIcon(R.drawable.ic_stat_cnc)
         .setContentTitle(title)
         .setContentText(body)
         .setStyle(NotificationCompat.BigTextStyle().bigText(body))
@@ -161,7 +172,7 @@ object CncNotificationHelper {
       )
     val notification =
       NotificationCompat.Builder(context, CHANNEL_DOWNTIME)
-        .setSmallIcon(R.mipmap.ic_launcher)
+        .setSmallIcon(R.drawable.ic_stat_cnc)
         .setContentTitle(title)
         .setContentText(body)
         .setStyle(NotificationCompat.BigTextStyle().bigText(body))
@@ -188,7 +199,7 @@ object CncNotificationHelper {
       )
     val notification =
       NotificationCompat.Builder(context, CHANNEL_INVENTORY)
-        .setSmallIcon(R.mipmap.ic_launcher)
+        .setSmallIcon(R.drawable.ic_stat_cnc)
         .setContentTitle(title)
         .setContentText(body)
         .setStyle(NotificationCompat.BigTextStyle().bigText(body))
@@ -197,6 +208,60 @@ object CncNotificationHelper {
         .setAutoCancel(true)
         .setVibrate(downtimeVibrationPattern)
         .setDefaults(NotificationCompat.DEFAULT_SOUND)
+        .setContentIntent(openIntent)
+        .build()
+
+    NotificationManagerCompat.from(context).notify(notificationId, notification)
+  }
+
+  fun showToolLifeAlert(context: Context, notificationId: Int, title: String, body: String) {
+    if (!hasNotificationPermission(context)) return
+    ensureChannels(context)
+    val openIntent =
+      PendingIntent.getActivity(
+        context,
+        notificationId,
+        Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+      )
+    val notification =
+      NotificationCompat.Builder(context, CHANNEL_MAINTENANCE)
+        .setSmallIcon(R.drawable.ic_stat_cnc)
+        .setContentTitle(title)
+        .setContentText(body)
+        .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+        .setCategory(NotificationCompat.CATEGORY_ALARM)
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setAutoCancel(true)
+        .setVibrate(downtimeVibrationPattern)
+        .setDefaults(NotificationCompat.DEFAULT_SOUND or NotificationCompat.DEFAULT_LIGHTS)
+        .setContentIntent(openIntent)
+        .build()
+
+    NotificationManagerCompat.from(context).notify(notificationId, notification)
+  }
+
+  fun showMaintenanceAlert(context: Context, notificationId: Int, title: String, body: String) {
+    if (!hasNotificationPermission(context)) return
+    ensureChannels(context)
+    val openIntent =
+      PendingIntent.getActivity(
+        context,
+        notificationId,
+        Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+      )
+    val notification =
+      NotificationCompat.Builder(context, CHANNEL_MAINTENANCE)
+        .setSmallIcon(R.drawable.ic_stat_cnc)
+        .setContentTitle(title)
+        .setContentText(body)
+        .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+        .setCategory(NotificationCompat.CATEGORY_REMINDER)
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setAutoCancel(true)
+        .setVibrate(downtimeVibrationPattern)
+        .setDefaults(NotificationCompat.DEFAULT_SOUND or NotificationCompat.DEFAULT_LIGHTS)
         .setContentIntent(openIntent)
         .build()
 

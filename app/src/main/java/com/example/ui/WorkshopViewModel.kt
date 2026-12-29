@@ -16,6 +16,7 @@ import com.example.data.InventoryItemEntity
 import com.example.data.InventoryMovementEntity
 import com.example.data.MachineEntity
 import com.example.data.MachineStatus
+import com.example.data.MaintenanceTaskEntity
 import com.example.data.MovementType
 import com.example.data.ProductionOrderEntity
 import com.example.data.QualityInspectionEntity
@@ -29,6 +30,7 @@ import com.example.data.SosAlertEntity
 import com.example.data.SosCategory
 import com.example.data.SosStatus
 import com.example.data.SyncStateKind
+import com.example.data.TechCardEntity
 import com.example.data.TimesheetEntryEntity
 import com.example.data.UserRole
 import com.example.data.WorkshopConfig
@@ -41,6 +43,7 @@ import com.example.domain.CheckItemResult
 import com.example.domain.CsvExporter
 import com.example.domain.FormatUtils
 import com.example.domain.InventoryCalculator
+import com.example.domain.InventoryCsvCodec
 import com.example.domain.MeasurementItem
 import com.example.domain.MeasurementVerdict
 import com.example.domain.PayrollCalculator
@@ -53,6 +56,7 @@ import com.example.domain.ToolWearEngine
 import com.example.security.PinSecurity
 import com.example.service.CncNotificationHelper
 import com.example.service.MonitoringForegroundService
+import com.example.service.ToolAndMaintenanceAlertCoordinator
 import com.example.sync.CncServerClient
 import com.example.sync.GoogleSheetsClient
 import com.example.sync.LocalServerStatus
@@ -132,6 +136,7 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
         val local = collectSnapshot()
         val merged = SyncMergeEngine.merge(local, incoming)
         applySnapshot(merged.snapshot)
+        checkToolAndMaintenanceAlertsNow()
         merged.snapshot
       },
     )
@@ -185,6 +190,12 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
   val qualityInspections: StateFlow<List<QualityInspectionEntity>> =
     db.qualityInspectionDao().observeRecent().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+  val maintenanceTasks: StateFlow<List<MaintenanceTaskEntity>> =
+    db.maintenanceDao().observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+  val techCards: StateFlow<List<TechCardEntity>> =
+    db.techCardDao().observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
   val pendingSyncSummary: StateFlow<PendingSyncSummary> =
     combine(
         combine(downtimes, defects, sosAlerts, timesheets, productionOrders) { dt, df, sos, ts, ord ->
@@ -205,8 +216,10 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
             auditLogs = aud.count { !it.synced },
           )
         },
-        qualityInspections,
-      ) { a, b, qi ->
+        combine(qualityInspections, maintenanceTasks, techCards) { qi, mnt, tc ->
+          Triple(qi.count { !it.synced }, mnt.count { !it.synced }, tc.count { !it.synced })
+        },
+      ) { a, b, (qiCount, mntCount, tcCount) ->
         PendingSyncSummary(
           downtimes = a.downtimes,
           defects = a.defects,
@@ -217,7 +230,9 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
           inventoryItems = b.inventoryItems,
           inventoryMovements = b.inventoryMovements,
           shiftChecklists = b.shiftChecklists,
-          qualityInspections = qi.count { !it.synced },
+          qualityInspections = qiCount,
+          maintenanceTasks = mntCount,
+          techCards = tcCount,
           auditLogs = b.auditLogs,
         )
       }
@@ -228,6 +243,8 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
       WorkshopSeeder.seedIfEmpty(db, _config.value.deviceId)
       WorkshopSeeder.seedInventoryIfEmpty(db)
       WorkshopSeeder.seedQualityInspectionsIfEmpty(db)
+      WorkshopSeeder.seedMaintenanceIfEmpty(db)
+      WorkshopSeeder.seedTechCardsIfEmpty(db)
     }
     if (_config.value.backgroundMonitorEnabled && CncNotificationHelper.hasNotificationPermission(getApplication())) {
       runCatching { MonitoringForegroundService.start(getApplication()) }
@@ -287,6 +304,16 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
           }
           is NetworkResult.Error -> Unit
         }
+      }
+    }
+    // Automated Push & Telegram monitor for cutting tool remaining life (<10%) & scheduled maintenance
+    viewModelScope.launch {
+      delay(2500L)
+      while (true) {
+        runCatching {
+          ToolAndMaintenanceAlertCoordinator.checkAndDispatch(getApplication(), db, prefs)
+        }
+        delay(30_000L)
       }
     }
   }
@@ -403,20 +430,147 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
         val durSec = ((now - openDt.startedAt) / 1000L).coerceAtLeast(0L)
         db.downtimeDao().upsert(openDt.copy(endedAt = now, durationSec = durSec, synced = false))
       }
+      val committedSetupMs = machine.currentSetupMillis(now)
       val start = if (machine.seriesStartMillis == 0L) now else machine.seriesStartMillis
       val updated =
         machine.copy(
           status = MachineStatus.RUNNING.name,
           seriesStartMillis = start,
           lastTickMillis = now,
+          setupElapsedMillis = committedSetupMs,
+          setupStartedAtMillis = 0L,
           currentDowntimeReasonCode = null,
           updatedAt = now,
           updatedByDeviceId = _config.value.deviceId,
           version = machine.version + 1,
         )
       db.machineDao().upsert(updated)
-      logAudit("MACHINE_RUN", machine.code, "Запуск / возобновление серии")
+      logAudit(
+        "MACHINE_RUN",
+        machine.code,
+        if (machine.statusEnum == MachineStatus.SETUP) {
+          "Запуск после наладки (SMED: ${FormatUtils.formatDurationShortSec(committedSetupMs / 1000L)})"
+        } else {
+          "Запуск / возобновление серии"
+        },
+      )
       emitMessage("${machine.code}: запущен")
+    }
+  }
+
+  fun startMachineSetup(machine: MachineEntity, resetSetupTimer: Boolean = false) {
+    val lang = _config.value.language
+    if (!canControlMachine(machine)) {
+      emitMessage(
+        if (lang == AppLanguage.UK) "Недостатньо прав для наладки ${machine.code}"
+        else "Недостаточно прав для наладки ${machine.code}"
+      )
+      return
+    }
+    viewModelScope.launch {
+      val now = System.currentTimeMillis()
+      val elapsed = machine.currentElapsedRunMillis(now)
+      val baseSetupMs =
+        if (resetSetupTimer) 0L
+        else if (machine.statusEnum == MachineStatus.SETUP && machine.setupStartedAtMillis > 0L) {
+          machine.currentSetupMillis(now)
+        } else {
+          machine.setupElapsedMillis
+        }
+      val openDt = db.downtimeDao().getOpenForMachine(machine.id)
+      if (openDt != null) {
+        val durSec = ((now - openDt.startedAt) / 1000L).coerceAtLeast(0L)
+        db.downtimeDao().upsert(openDt.copy(endedAt = now, durationSec = durSec, synced = false))
+      }
+      val updated =
+        machine.copy(
+          status = MachineStatus.SETUP.name,
+          elapsedRunMillis = elapsed,
+          lastTickMillis = now,
+          setupElapsedMillis = baseSetupMs,
+          setupStartedAtMillis = now,
+          currentDowntimeReasonCode = 1,
+          updatedAt = now,
+          updatedByDeviceId = _config.value.deviceId,
+          version = machine.version + 1,
+        )
+      db.machineDao().upsert(updated)
+      val user = _currentUser.value
+      val reasonLabel = DowntimeCatalog.labelFor(1)
+      db.downtimeDao().upsert(
+        DowntimeEventEntity(
+          id = UUID.randomUUID().toString(),
+          machineId = machine.id,
+          machineCode = machine.code,
+          reasonCode = 1,
+          reasonLabel = reasonLabel,
+          note =
+            if (machine.programNumber.isNotBlank()) "SMED наладка · УП ${machine.programNumber}"
+            else "SMED наладка",
+          startedAt = now,
+          operatorId = user?.id,
+          operatorName = user?.fullName.orEmpty(),
+        )
+      )
+      logAudit("MACHINE_SETUP", machine.code, "Запущен таймер SMED (цель ${machine.setupTargetMin} мин)")
+      emitMessage(
+        if (lang == AppLanguage.UK) "${machine.code}: наладка SMED запущена (ціль ${machine.setupTargetMin} хв)"
+        else "${machine.code}: наладка SMED запущена (цель ${machine.setupTargetMin} мин)"
+      )
+    }
+  }
+
+  fun saveMachineSetupCard(
+    machine: MachineEntity,
+    programNumber: String,
+    setupNotes: String,
+    drawingPhotoPath: String,
+    setupTargetMin: Int,
+  ) {
+    val lang = _config.value.language
+    if (!canControlMachine(machine) && _currentUser.value?.roleEnum != UserRole.ADMIN) {
+      emitMessage(
+        if (lang == AppLanguage.UK) "Недостатньо прав для зміни карти наладки"
+        else "Недостаточно прав для изменения карты наладки"
+      )
+      return
+    }
+    viewModelScope.launch {
+      val now = System.currentTimeMillis()
+      val cleanProgram = programNumber.trim()
+      val cleanNotes = setupNotes.trim()
+      val cleanPhoto = drawingPhotoPath.trim()
+      val cleanTarget = setupTargetMin.coerceIn(5, 480)
+      db.machineDao().upsert(
+        machine.copy(
+          programNumber = cleanProgram,
+          setupNotes = cleanNotes,
+          drawingPhotoPath = cleanPhoto,
+          setupTargetMin = cleanTarget,
+          updatedAt = now,
+          updatedByDeviceId = _config.value.deviceId,
+          version = machine.version + 1,
+        )
+      )
+      val activeOrder = db.productionOrderDao().getForMachine(machine.id).firstOrNull { it.status == "ACTIVE" }
+      if (activeOrder != null) {
+        db.productionOrderDao().upsert(
+          activeOrder.copy(
+            programNumber = cleanProgram,
+            setupNotes = cleanNotes,
+            drawingPhotoPath = cleanPhoto,
+            setupTargetMin = cleanTarget,
+            updatedAt = now,
+            version = activeOrder.version + 1,
+            synced = false,
+          )
+        )
+      }
+      logAudit("SETUP_CARD_SAVE", machine.code, "УП: ${cleanProgram.ifBlank { "-" }}, SMED: $cleanTarget мин")
+      emitMessage(
+        if (lang == AppLanguage.UK) "${machine.code}: карту наладки збережено"
+        else "${machine.code}: карта наладки сохранена"
+      )
     }
   }
 
@@ -430,11 +584,22 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
       val elapsed = machine.currentElapsedRunMillis(now)
       val reasonLabel = DowntimeCatalog.labelFor(reasonCode)
       val targetStatus = if (isAlarm || reasonCode == 5) MachineStatus.ALARM else if (reasonCode == 1) MachineStatus.SETUP else MachineStatus.PAUSED
+      val newSetupElapsed =
+        if (machine.statusEnum == MachineStatus.SETUP) machine.currentSetupMillis(now)
+        else machine.setupElapsedMillis
+      val newSetupStarted =
+        when {
+          targetStatus == MachineStatus.SETUP && machine.setupStartedAtMillis > 0L -> machine.setupStartedAtMillis
+          targetStatus == MachineStatus.SETUP -> now
+          else -> 0L
+        }
       val updated =
         machine.copy(
           status = targetStatus.name,
           elapsedRunMillis = elapsed,
           lastTickMillis = now,
+          setupElapsedMillis = newSetupElapsed,
+          setupStartedAtMillis = newSetupStarted,
           currentDowntimeReasonCode = reasonCode,
           updatedAt = now,
           updatedByDeviceId = _config.value.deviceId,
@@ -473,9 +638,10 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
           body = "${machine.name} · ${DowntimeCatalog.labelFor(reasonCode, lang)}${if (note.isNotBlank()) " — ${note.trim()}" else ""}",
         )
       }
+      val esc = TelegramBotFormatter::escapeHtml
       notifyTelegramIfConfigured(
         isEnabled = _config.value.tgNotifyPause,
-        text = "⏸ ${machine.code} (${machine.name})\nСтатус: ${targetStatus.labelRu}\nПричина: $reasonLabel${if (note.isNotBlank()) "\nКомментарий: ${note.trim()}" else ""}",
+        text = "⏸ <b>${esc(machine.code)}</b> (${esc(machine.name)})\nСтатус: ${esc(targetStatus.labelRu)}\nПричина: ${esc(reasonLabel)}${if (note.isNotBlank()) "\nКомментарий: <i>${esc(note.trim())}</i>" else ""}",
       )
     }
   }
@@ -521,7 +687,7 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
       if (running.isNotEmpty()) {
         notifyTelegramIfConfigured(
           isEnabled = _config.value.tgNotifyPause,
-          text = "🛑 Массовая пауза (/pauseall)\nОстановлено станков: ${running.size}\nИнициатор: ${user.fullName}",
+          text = "🛑 <b>Массовая пауза</b> (/pause_all)\nОстановлено станков: <b>${running.size}</b>\nИнициатор: ${TelegramBotFormatter.escapeHtml(user.fullName)}",
         )
       }
     }
@@ -605,8 +771,11 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
         )
         notifyTelegramIfConfigured(
           isEnabled = _config.value.tgNotifyLowBar,
-          text = "⚠️ ${machine.code}: автопауза!\nЗакончился пруток (остаток ${"%.0f".format(newBarRemaining)} мм). Загрузите новый пруток.",
+          text = "⚠️ <b>${TelegramBotFormatter.escapeHtml(machine.code)}</b>: автопауза!\nЗакончился пруток (остаток ${"%.0f".format(newBarRemaining)} мм). Загрузите новый пруток.",
         )
+      }
+      if (actualDelta != 0) {
+        ToolAndMaintenanceAlertCoordinator.checkAndDispatch(getApplication(), db, prefs)
       }
     }
   }
@@ -679,7 +848,7 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
   fun saveInventoryItem(item: InventoryItemEntity, isNew: Boolean) {
     val user = _currentUser.value ?: return
     val lang = _config.value.language
-    if (user.roleEnum != UserRole.ADMIN && !currentPermissions().canControlMachines) {
+    if (user.roleEnum != UserRole.ADMIN && !currentPermissions().canManageInventory) {
       emitMessage(
         if (lang == AppLanguage.UK) "Недостатньо прав для зміни складу"
         else "Недостаточно прав для изменения склада"
@@ -732,10 +901,10 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
   fun deleteInventoryItem(item: InventoryItemEntity) {
     val user = _currentUser.value ?: return
     val lang = _config.value.language
-    if (user.roleEnum != UserRole.ADMIN) {
+    if (user.roleEnum != UserRole.ADMIN && !currentPermissions().canManageInventory) {
       emitMessage(
-        if (lang == AppLanguage.UK) "Видалення позицій доступне лише адміністратору"
-        else "Удаление позиций доступно только администратору"
+        if (lang == AppLanguage.UK) "Недостатньо прав для видалення позицій складу"
+        else "Недостаточно прав для удаления позиций склада"
       )
       return
     }
@@ -788,6 +957,7 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
       emitMessage(
         "${current.name}: ${type.localizedLabel(lang)} (${InventoryCalculator.formatQty(newBal)} ${current.unit})"
       )
+      ToolAndMaintenanceAlertCoordinator.checkAndDispatch(getApplication(), db, prefs)
     }
   }
 
@@ -841,14 +1011,192 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
         title = title,
         body = body,
       )
+      val esc = TelegramBotFormatter::escapeHtml
       notifyTelegramIfConfigured(
         isEnabled = _config.value.tgNotifyLowBar,
-        text = "$title\n$body" +
-          (if (employeeName.isNotBlank()) "\n${if (lang == AppLanguage.UK) "Останній рух" else "Последнее движение"}: $employeeName" else "") +
-          (if (machineCode.isNotBlank()) " ($machineCode)" else ""),
+        text = "<b>${esc(title)}</b>\n${esc(body)}" +
+          (if (employeeName.isNotBlank()) "\n${if (lang == AppLanguage.UK) "Останній рух" else "Последнее движение"}: ${esc(employeeName)}" else "") +
+          (if (machineCode.isNotBlank()) " (${esc(machineCode)})" else ""),
       )
     }
     return newQty
+  }
+
+  fun importInventoryCsv(rawCsv: String) {
+    val user = _currentUser.value ?: return
+    val lang = _config.value.language
+    if (user.roleEnum != UserRole.ADMIN && !currentPermissions().canManageInventory) {
+      emitMessage(if (lang == AppLanguage.UK) "Немає прав на імпорт складу" else "Нет прав на импорт склада")
+      return
+    }
+    val parsed = InventoryCsvCodec.parseInventoryCsv(rawCsv)
+    if (parsed.rows.isEmpty()) {
+      val firstErr = parsed.errors.firstOrNull().orEmpty()
+      emitMessage(
+        if (lang == AppLanguage.UK) "Не вдалося імпортувати CSV: $firstErr"
+        else "Не удалось импортировать CSV: $firstErr"
+      )
+      return
+    }
+    viewModelScope.launch {
+      val existing = db.inventoryDao().getAllItems()
+      val bySku = existing.filter { it.sku.isNotBlank() }.associateBy { it.sku.uppercase() }.toMutableMap()
+      val byName = existing.associateBy { it.name.lowercase() }.toMutableMap()
+      val now = System.currentTimeMillis()
+      var created = 0
+      var updated = 0
+
+      for (row in parsed.rows) {
+        val match =
+          (row.sku.takeIf { it.isNotBlank() }?.let { bySku[it.uppercase()] })
+            ?: byName[row.name.lowercase()]
+        if (match != null) {
+          val delta = row.quantity - match.quantity
+          val saved =
+            match.copy(
+              sku = row.sku.ifBlank { match.sku },
+              name = row.name.ifBlank { match.name },
+              category = row.category.name,
+              materialGrade = row.materialGrade.ifBlank { match.materialGrade },
+              diameterMm = if (row.diameterMm > 0.0) row.diameterMm else match.diameterMm,
+              unitLengthMm = if (row.unitLengthMm > 0.0) row.unitLengthMm else match.unitLengthMm,
+              quantity = row.quantity,
+              minQuantity = row.minQuantity,
+              unit = row.unit.ifBlank { match.unit },
+              location = row.location.ifBlank { match.location },
+              updatedAt = now,
+              version = match.version + 1L,
+              synced = false,
+            )
+          db.inventoryDao().upsertItem(saved)
+          if (kotlin.math.abs(delta) > 0.0001) {
+            db.inventoryDao().insertMovement(
+              InventoryMovementEntity(
+                id = "mv-${UUID.randomUUID().toString().take(8)}",
+                itemId = saved.id,
+                itemName = saved.name,
+                type = MovementType.ADJUST.name,
+                quantityDelta = delta,
+                balanceAfter = saved.quantity,
+                employeeId = user.id,
+                employeeName = user.fullName,
+                note = if (lang == AppLanguage.UK) "Імпорт CSV залишків" else "Импорт CSV остатков",
+                createdAt = now,
+              )
+            )
+          }
+          if (saved.sku.isNotBlank()) bySku[saved.sku.uppercase()] = saved
+          byName[saved.name.lowercase()] = saved
+          updated++
+        } else {
+          val newItem =
+            InventoryItemEntity(
+              id = "inv-${UUID.randomUUID().toString().take(8)}",
+              sku = row.sku,
+              name = row.name,
+              category = row.category.name,
+              materialGrade = row.materialGrade,
+              diameterMm = row.diameterMm,
+              unitLengthMm = row.unitLengthMm,
+              quantity = row.quantity,
+              minQuantity = row.minQuantity,
+              unit = row.unit,
+              location = row.location,
+              updatedAt = now,
+              version = 1L,
+              synced = false,
+            )
+          db.inventoryDao().upsertItem(newItem)
+          if (newItem.quantity > 0.0) {
+            db.inventoryDao().insertMovement(
+              InventoryMovementEntity(
+                id = "mv-${UUID.randomUUID().toString().take(8)}",
+                itemId = newItem.id,
+                itemName = newItem.name,
+                type = MovementType.RECEIPT.name,
+                quantityDelta = newItem.quantity,
+                balanceAfter = newItem.quantity,
+                employeeId = user.id,
+                employeeName = user.fullName,
+                note = if (lang == AppLanguage.UK) "Імпорт CSV (нова позиція)" else "Импорт CSV (новая позиция)",
+                createdAt = now,
+              )
+            )
+          }
+          if (newItem.sku.isNotBlank()) bySku[newItem.sku.uppercase()] = newItem
+          byName[newItem.name.lowercase()] = newItem
+          created++
+        }
+      }
+      logAudit("INV_CSV_IMPORT", "Склад", "Создано: $created, обновлено: $updated, пропущено: ${parsed.skippedLines}")
+      emitMessage(
+        if (lang == AppLanguage.UK) "CSV залишки: +$created нових, $updated оновлено"
+        else "CSV остатки: +$created новых, $updated обновлено"
+      )
+    }
+  }
+
+  fun importInventoryMovementsCsv(rawCsv: String) {
+    val user = _currentUser.value ?: return
+    val lang = _config.value.language
+    if (user.roleEnum != UserRole.ADMIN && !currentPermissions().canManageInventory) {
+      emitMessage(if (lang == AppLanguage.UK) "Немає прав на імпорт рухів" else "Нет прав на импорт движений")
+      return
+    }
+    val parsed = InventoryCsvCodec.parseMovementsCsv(rawCsv)
+    if (parsed.rows.isEmpty()) {
+      val firstErr = parsed.errors.firstOrNull().orEmpty()
+      emitMessage(
+        if (lang == AppLanguage.UK) "Не вдалося прочитати таблицю рухів: $firstErr"
+        else "Не удалось прочитать таблицу движений: $firstErr"
+      )
+      return
+    }
+    viewModelScope.launch {
+      val items = db.inventoryDao().getAllItems().toMutableList()
+      val machineByCode = db.machineDao().getAll().associateBy { it.code.uppercase() }
+      var applied = 0
+      var notFound = 0
+
+      for (row in parsed.rows) {
+        val ref = row.itemSkuOrName.trim()
+        val idx =
+          items.indexOfFirst {
+            (it.sku.isNotBlank() && it.sku.equals(ref, ignoreCase = true)) ||
+              it.name.equals(ref, ignoreCase = true)
+          }
+        if (idx < 0) {
+          notFound++
+          continue
+        }
+        val current = items[idx]
+        val delta =
+          when (row.type) {
+            MovementType.RECEIPT -> row.amount
+            MovementType.ISSUE, MovementType.AUTO_DEDUCT -> -row.amount
+            MovementType.ADJUST -> row.amount - current.quantity
+          }
+        val machine = row.machineCode.takeIf { it.isNotBlank() }?.let { machineByCode[it.uppercase()] }
+        val newBal =
+          applyInventoryDelta(
+            item = current,
+            type = row.type,
+            delta = delta,
+            employeeId = user.id,
+            employeeName = row.employeeName.ifBlank { user.fullName },
+            machineId = machine?.id,
+            machineCode = machine?.code ?: row.machineCode,
+            note = row.note.ifBlank { if (lang == AppLanguage.UK) "Імпорт CSV" else "Импорт CSV" },
+          )
+        items[idx] = current.copy(quantity = newBal, version = current.version + 1L)
+        applied++
+      }
+      logAudit("INV_MV_CSV_IMPORT", "Склад", "Проведено: $applied, не найдено: $notFound")
+      emitMessage(
+        if (lang == AppLanguage.UK) "Проведено операцій: $applied${if (notFound > 0) ", не знайдено: $notFound" else ""}"
+        else "Проведено операций: $applied${if (notFound > 0) ", не найдено: $notFound" else ""}"
+      )
+    }
   }
 
   fun toggleAutoPauseBar(machine: MachineEntity, enabled: Boolean) {
@@ -946,6 +1294,13 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
   ) {
     val user = _currentUser.value ?: return
     val lang = _config.value.language
+    if (user.roleEnum != UserRole.ADMIN && !currentPermissions().canInspectQuality) {
+      emitMessage(
+        if (lang == AppLanguage.UK) "Заміри ОТК доступні ролі ОТК або адміністратору"
+        else "Замеры ОТК доступны роли ОТК или администратору"
+      )
+      return
+    }
     if (measurements.isEmpty()) {
       emitMessage(
         if (lang == AppLanguage.UK) "Додайте хоча б один замір"
@@ -1044,7 +1399,13 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
       if (photoFile != null) {
         TelegramBotClient.sendPhoto(cfg.telegramBotToken, targetChat, photoFile, caption, htmlMode = true)
       } else {
-        TelegramBotClient.sendMessage(cfg.telegramBotToken, targetChat, caption, htmlMode = true)
+        TelegramBotClient.sendMessage(
+          botToken = cfg.telegramBotToken,
+          chatId = targetChat,
+          text = caption,
+          htmlMode = true,
+          replyMarkupJson = TelegramBotFormatter.quickNavInlineKeyboard(lang),
+        )
       }
     if (showFeedback) {
       when (result) {
@@ -1110,7 +1471,13 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
       if (photoFile != null) {
         TelegramBotClient.sendPhoto(cfg.telegramBotToken, targetChat, photoFile, caption, htmlMode = true)
       } else {
-        TelegramBotClient.sendMessage(cfg.telegramBotToken, targetChat, caption, htmlMode = true)
+        TelegramBotClient.sendMessage(
+          botToken = cfg.telegramBotToken,
+          chatId = targetChat,
+          text = caption,
+          htmlMode = true,
+          replyMarkupJson = TelegramBotFormatter.quickNavInlineKeyboard(lang),
+        )
       }
     if (showFeedback) {
       when (result) {
@@ -1213,9 +1580,10 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
         title = "🚨 SOS: ${category.localizedLabel(lang)}",
         body = "$machineName — ${message.ifBlank { user.fullName }}",
       )
+      val esc = TelegramBotFormatter::escapeHtml
       notifyTelegramIfConfigured(
         isEnabled = _config.value.tgNotifySos,
-        text = "🚨 SOS: ${category.labelRu}\nСтанок: $machineName\nВызвал: ${user.fullName}${if (message.isNotBlank()) "\nСообщение: ${message.trim()}" else ""}",
+        text = "🚨 <b>SOS: ${esc(category.labelRu)}</b>\nСтанок: <b>${esc(machineName)}</b>\nВызвал: ${esc(user.fullName)}${if (message.isNotBlank()) "\nСообщение: <i>${esc(message.trim())}</i>" else ""}",
       )
     }
   }
@@ -1242,9 +1610,10 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
         )
       logAudit("SOS_ACCEPTED", alert.machineName, "Принял ${user.fullName} за ${FormatUtils.formatDurationShortSec(reactionSec)}")
       emitMessage("Вызов принят (реакция: ${FormatUtils.formatDurationShortSec(reactionSec)})")
+      val esc = TelegramBotFormatter::escapeHtml
       notifyTelegramIfConfigured(
         isEnabled = _config.value.tgNotifySos,
-        text = "✅ SOS ПРИНЯТ\nСтанок: ${alert.machineName}\nКатегория: ${alert.categoryEnum.labelRu}\nПринял: ${user.fullName}\nВремя реакции: ${FormatUtils.formatDurationShortSec(reactionSec)}",
+        text = "✅ <b>SOS ПРИНЯТ</b>\nСтанок: <b>${esc(alert.machineName)}</b>\nКатегория: ${esc(alert.categoryEnum.labelRu)}\nПринял: ${esc(user.fullName)}\nВремя реакции: <b>${FormatUtils.formatDurationShortSec(reactionSec)}</b>",
       )
     }
   }
@@ -1432,6 +1801,99 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
     }
   }
 
+  fun assignEmployeeShiftBrigade(employee: EmployeeEntity, shiftType: String) {
+    val user = _currentUser.value ?: return
+    val lang = _config.value.language
+    if (!currentPermissions().canEditTimesheet && user.roleEnum != UserRole.ADMIN) {
+      emitMessage(if (lang == AppLanguage.UK) "Немає прав на зміну графіка" else "Нет прав на изменение графика")
+      return
+    }
+    viewModelScope.launch {
+      val updated = employee.copy(shiftType = shiftType, updatedAt = System.currentTimeMillis())
+      db.employeeDao().upsert(updated)
+      if (_currentUser.value?.id == updated.id) _currentUser.value = updated
+      val brigade = com.example.domain.ShiftBrigade.fromCode(shiftType)
+      logAudit("SHIFT_BRIGADE", employee.fullName, "Бригада: ${brigade.shortCode}")
+      emitMessage("${employee.fullName}: ${brigade.shortCode}")
+    }
+  }
+
+  fun assignEmployeesToShiftForDate(
+    employeeIds: List<String>,
+    dateIso: String,
+    template: ShiftTemplateEntity,
+  ) {
+    val user = _currentUser.value ?: return
+    val lang = _config.value.language
+    if (!currentPermissions().canEditTimesheet && user.roleEnum != UserRole.ADMIN) {
+      emitMessage(if (lang == AppLanguage.UK) "Немає прав на розподіл змін" else "Нет прав на распределение смен")
+      return
+    }
+    if (employeeIds.isEmpty()) return
+    viewModelScope.launch {
+      val existingMap = db.timesheetDao().getAll().associateBy { it.id }
+      val now = System.currentTimeMillis()
+      val batch =
+        employeeIds.map { empId ->
+          val id = "${empId}_$dateIso"
+          val prev = existingMap[id]
+          TimesheetEntryEntity(
+            id = id,
+            employeeId = empId,
+            dateIso = dateIso,
+            shiftTemplateId = template.id,
+            shiftLabel = template.shortCode,
+            plannedHours = template.hours,
+            actualHours = template.hours,
+            overtimeHours = 0.0,
+            nightHours = template.nightHours,
+            multiplier = template.multiplier,
+            updatedAt = now,
+            updatedByDeviceId = _config.value.deviceId,
+            version = (prev?.version ?: 0L) + 1L,
+            synced = false,
+          )
+        }
+      db.timesheetDao().upsertAll(batch)
+      logAudit("SHIFT_DISTRIBUTION", dateIso, "Назначено сотрудников: ${batch.size} (${template.shortCode})")
+      emitMessage(
+        if (lang == AppLanguage.UK) "Призначено зміну ${template.shortCode} на $dateIso (${batch.size} осіб)"
+        else "Назначена смена ${template.shortCode} на $dateIso (${batch.size} чел.)"
+      )
+    }
+  }
+
+  fun copyPreviousTimesheetDay(employeeId: String, targetDateIso: String) {
+    val user = _currentUser.value ?: return
+    val lang = _config.value.language
+    if (!currentPermissions().canEditTimesheet && user.roleEnum != UserRole.ADMIN) return
+    viewModelScope.launch {
+      val allForEmp = db.timesheetDao().getAll().filter { it.employeeId == employeeId && it.dateIso < targetDateIso && it.actualHours > 0.0 }
+      val prev = allForEmp.maxByOrNull { it.dateIso }
+      if (prev == null) {
+        emitMessage(if (lang == AppLanguage.UK) "Немає попередньої зміни для копіювання" else "Нет предыдущей смены для копирования")
+        return@launch
+      }
+      val existing = db.timesheetDao().getAll().firstOrNull { it.id == "${employeeId}_$targetDateIso" }
+      val copyEntry =
+        prev.copy(
+          id = "${employeeId}_$targetDateIso",
+          dateIso = targetDateIso,
+          bonusAmount = 0.0,
+          penaltyAmount = 0.0,
+          updatedAt = System.currentTimeMillis(),
+          updatedByDeviceId = _config.value.deviceId,
+          version = (existing?.version ?: 0L) + 1L,
+          synced = false,
+        )
+      db.timesheetDao().upsert(copyEntry)
+      emitMessage(
+        if (lang == AppLanguage.UK) "Скопійовано зміну ${copyEntry.shiftLabel} на $targetDateIso"
+        else "Скопирована смена ${copyEntry.shiftLabel} на $targetDateIso"
+      )
+    }
+  }
+
   // ---- Employee Registration & Admin Management ----
 
   fun createRegistrationRequest(
@@ -1534,6 +1996,7 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
     telegramId: String,
     assignedMachineIds: String,
     newPin: String,
+    shiftType: String = existing?.shiftType ?: "SHIFT_12_DAY",
   ) {
     val user = _currentUser.value ?: return
     if (user.roleEnum != UserRole.ADMIN) {
@@ -1562,7 +2025,7 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
           role = role.name,
           pinHash = pinHash,
           hourlyRate = hourlyRate.coerceAtLeast(0.0),
-          shiftType = existing?.shiftType ?: "SHIFT_12H",
+          shiftType = shiftType.ifBlank { "SHIFT_12_DAY" },
           telegramId = telegramId.filter { it.isDigit() || it == '-' }.take(20),
           assignedMachineIds = assignedMachineIds,
           isActive = existing?.isActive ?: true,
@@ -1617,6 +2080,7 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
     updateLocalServerState(isAdmin = _currentUser.value?.roleEnum == UserRole.ADMIN)
     viewModelScope.launch { logAudit("SETTINGS_SAVE", "Настройки", "Обновлена конфигурация цеха") }
     emitMessage(if (fixed.language == AppLanguage.UK) "Налаштування збережено" else "Настройки сохранены")
+    checkToolAndMaintenanceAlertsNow()
   }
 
   fun setLocalServerEnabled(enabled: Boolean) {
@@ -1744,6 +2208,10 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
     material: String,
     targetQty: Int,
     cycleTimeSec: Int,
+    programNumber: String = "",
+    setupNotes: String = "",
+    drawingPhotoPath: String = "",
+    setupTargetMin: Int = 30,
   ) {
     if (partCode.isBlank()) return
     val lang = _config.value.language
@@ -1751,6 +2219,7 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
       val existing = db.productionOrderDao().getForMachine(machineId)
       val hasActive = existing.any { it.status == "ACTIVE" }
       val nextPriority = (existing.maxOfOrNull { it.priority } ?: 0) + 1
+      val now = System.currentTimeMillis()
       val order =
         ProductionOrderEntity(
           id = "ord-${UUID.randomUUID().toString().take(8)}",
@@ -1762,6 +2231,12 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
           cycleTimeSec = cycleTimeSec.coerceAtLeast(1),
           priority = nextPriority,
           status = if (hasActive) "QUEUED" else "ACTIVE",
+          programNumber = programNumber.trim(),
+          setupNotes = setupNotes.trim(),
+          drawingPhotoPath = drawingPhotoPath.trim(),
+          setupTargetMin = setupTargetMin.coerceIn(5, 480),
+          createdAt = now,
+          updatedAt = now,
         )
       db.productionOrderDao().upsert(order)
       if (!hasActive) {
@@ -1773,7 +2248,11 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
               targetQty = order.targetQty,
               completedQty = 0,
               cycleTimeSec = order.cycleTimeSec,
-              updatedAt = System.currentTimeMillis(),
+              programNumber = order.programNumber.ifBlank { m.programNumber },
+              setupNotes = order.setupNotes.ifBlank { m.setupNotes },
+              drawingPhotoPath = order.drawingPhotoPath.ifBlank { m.drawingPhotoPath },
+              setupTargetMin = order.setupTargetMin,
+              updatedAt = now,
               version = m.version + 1,
             )
           )
@@ -1795,9 +2274,9 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
       val list = db.productionOrderDao().getForMachine(machine.id)
       list.forEach { o ->
         if (o.id == order.id) {
-          db.productionOrderDao().upsert(o.copy(status = "ACTIVE"))
+          db.productionOrderDao().upsert(o.copy(status = "ACTIVE", updatedAt = now, version = o.version + 1, synced = false))
         } else if (o.status == "ACTIVE") {
-          db.productionOrderDao().upsert(o.copy(status = "QUEUED"))
+          db.productionOrderDao().upsert(o.copy(status = "QUEUED", updatedAt = now, version = o.version + 1, synced = false))
         }
       }
       db.machineDao().upsert(
@@ -1806,6 +2285,12 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
           targetQty = order.targetQty,
           completedQty = order.completedQty,
           cycleTimeSec = order.cycleTimeSec,
+          programNumber = order.programNumber.ifBlank { machine.programNumber },
+          setupNotes = order.setupNotes.ifBlank { machine.setupNotes },
+          drawingPhotoPath = order.drawingPhotoPath.ifBlank { machine.drawingPhotoPath },
+          setupTargetMin = order.setupTargetMin.coerceIn(5, 480),
+          setupElapsedMillis = 0L,
+          setupStartedAtMillis = if (machine.statusEnum == MachineStatus.SETUP) now else 0L,
           seriesStartMillis = now,
           elapsedRunMillis = 0L,
           lastTickMillis = if (machine.statusEnum == MachineStatus.RUNNING) now else 0L,
@@ -1830,17 +2315,31 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
       val list = db.productionOrderDao().getForMachine(machine.id)
       val currentActive = list.firstOrNull { it.status == "ACTIVE" }
       if (currentActive != null) {
-        db.productionOrderDao().upsert(currentActive.copy(status = "DONE", completedQty = machine.completedQty))
+        db.productionOrderDao().upsert(
+          currentActive.copy(
+            status = "DONE",
+            completedQty = machine.completedQty,
+            updatedAt = now,
+            version = currentActive.version + 1,
+            synced = false,
+          )
+        )
       }
       val nextOrder = list.filter { it.status == "QUEUED" && it.id != currentActive?.id }.minByOrNull { it.priority }
       if (nextOrder != null) {
-        db.productionOrderDao().upsert(nextOrder.copy(status = "ACTIVE"))
+        db.productionOrderDao().upsert(nextOrder.copy(status = "ACTIVE", updatedAt = now, version = nextOrder.version + 1, synced = false))
         db.machineDao().upsert(
           machine.copy(
             currentOrder = nextOrder.partCode,
             targetQty = nextOrder.targetQty,
             completedQty = nextOrder.completedQty,
             cycleTimeSec = nextOrder.cycleTimeSec,
+            programNumber = nextOrder.programNumber.ifBlank { machine.programNumber },
+            setupNotes = nextOrder.setupNotes.ifBlank { machine.setupNotes },
+            drawingPhotoPath = nextOrder.drawingPhotoPath.ifBlank { machine.drawingPhotoPath },
+            setupTargetMin = nextOrder.setupTargetMin.coerceIn(5, 480),
+            setupElapsedMillis = 0L,
+            setupStartedAtMillis = if (machine.statusEnum == MachineStatus.SETUP) now else 0L,
             seriesStartMillis = now,
             elapsedRunMillis = 0L,
             lastTickMillis = if (machine.statusEnum == MachineStatus.RUNNING) now else 0L,
@@ -1875,6 +2374,247 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
     }
   }
 
+  // ---- Preventive Maintenance Regulations (Moto-Hours) ----
+
+  fun saveMaintenanceTask(
+    existing: MaintenanceTaskEntity?,
+    machine: MachineEntity,
+    title: String,
+    category: String,
+    intervalHours: Double,
+    warningBeforeHours: Double,
+    notes: String,
+  ) {
+    val user = _currentUser.value ?: return
+    val lang = _config.value.language
+    if (user.roleEnum != UserRole.ADMIN && !canControlMachine(machine)) {
+      emitMessage(
+        if (lang == AppLanguage.UK) "Недостатньо прав для редагування ТО"
+        else "Недостаточно прав для редактирования ТО"
+      )
+      return
+    }
+    if (title.isBlank() || intervalHours <= 0.0) {
+      emitMessage(
+        if (lang == AppLanguage.UK) "Вкажіть назву регламенту ТО та інтервал"
+        else "Укажите название регламента ТО и интервал"
+      )
+      return
+    }
+    viewModelScope.launch {
+      val now = System.currentTimeMillis()
+      val safeInterval = intervalHours.coerceIn(1.0, 20_000.0)
+      val safeWarn = warningBeforeHours.coerceIn(0.0, safeInterval * 0.5)
+      val task =
+        MaintenanceTaskEntity(
+          id = existing?.id ?: "mnt-${UUID.randomUUID().toString().take(8)}",
+          machineId = machine.id,
+          machineCode = machine.code,
+          title = title.trim(),
+          category = category.trim().ifBlank { "СОЖ / Фильтры" },
+          intervalHours = safeInterval,
+          warningBeforeHours = safeWarn,
+          lastDoneMotoHours = existing?.lastDoneMotoHours ?: machine.totalMotoHours(now),
+          lastDoneAt = existing?.lastDoneAt ?: now,
+          lastDoneByName = existing?.lastDoneByName ?: user.fullName,
+          notes = notes.trim(),
+          updatedAt = now,
+          version = (existing?.version ?: 0L) + 1L,
+          synced = false,
+        )
+      db.maintenanceDao().upsert(task)
+      logAudit(if (existing == null) "MAINT_ADD" else "MAINT_EDIT", machine.code, "${task.title} (${safeInterval.toInt()} ч)")
+      emitMessage(
+        if (lang == AppLanguage.UK) "Регламент ТО збережено: ${machine.code}"
+        else "Регламент ТО сохранён: ${machine.code}"
+      )
+      ToolAndMaintenanceAlertCoordinator.checkAndDispatch(getApplication(), db, prefs)
+    }
+  }
+
+  // ---- Electronic Tech Cards & NC Program Versions ----
+
+  fun saveTechCard(card: TechCardEntity, archivePreviousVersions: Boolean = false) {
+    val user = _currentUser.value ?: return
+    val lang = _config.value.language
+    val canManage = user.roleEnum == UserRole.ADMIN || user.roleEnum == UserRole.OPERATOR || user.roleEnum == UserRole.QC_INSPECTOR
+    if (!canManage) {
+      emitMessage(
+        if (lang == AppLanguage.UK) "Недостатньо прав для редагування техкарт"
+        else "Недостаточно прав для редактирования техкарт"
+      )
+      return
+    }
+    if (card.partCode.isBlank() || card.programNumber.isBlank()) {
+      emitMessage(
+        if (lang == AppLanguage.UK) "Вкажіть код деталі та номер УП"
+        else "Укажите код детали и номер УП"
+      )
+      return
+    }
+    viewModelScope.launch {
+      val now = System.currentTimeMillis()
+      val cleanVersion = card.programVersion.trim().removePrefix("v").removePrefix("V").ifBlank { "1.0" }
+      if (archivePreviousVersions && card.isActiveVersion) {
+        val existingForPart = db.techCardDao().getForPartCode(card.partCode.trim())
+        val archived =
+          existingForPart
+            .filter { it.id != card.id && it.isActiveVersion }
+            .map { it.copy(isActiveVersion = false, updatedAt = now, version = it.version + 1L, synced = false) }
+        if (archived.isNotEmpty()) {
+          db.techCardDao().upsertAll(archived)
+        }
+      }
+      val saved =
+        card.copy(
+          partCode = card.partCode.trim(),
+          programNumber = card.programNumber.trim(),
+          programVersion = cleanVersion,
+          authorName = user.fullName,
+          updatedAt = now,
+          version = card.version + 1L,
+          synced = false,
+        )
+      db.techCardDao().upsert(saved)
+      logAudit("TECH_CARD_SAVE", saved.partCode, "${saved.programNumber} v$cleanVersion")
+      emitMessage(
+        if (lang == AppLanguage.UK) "Техкарту збережено: ${saved.partCode} (v$cleanVersion)"
+        else "Техкарта сохранена: ${saved.partCode} (v$cleanVersion)"
+      )
+    }
+  }
+
+  fun deleteTechCard(card: TechCardEntity) {
+    val user = _currentUser.value ?: return
+    val lang = _config.value.language
+    if (user.roleEnum != UserRole.ADMIN && user.roleEnum != UserRole.OPERATOR && user.roleEnum != UserRole.QC_INSPECTOR) {
+      emitMessage(
+        if (lang == AppLanguage.UK) "Недостатньо прав для видалення техкарти"
+        else "Недостаточно прав для удаления техкарты"
+      )
+      return
+    }
+    viewModelScope.launch {
+      db.techCardDao().deleteById(card.id)
+      val ver = card.programVersion.trim().removePrefix("v").removePrefix("V")
+      logAudit("TECH_CARD_DELETE", card.partCode, "${card.programNumber} v$ver")
+      emitMessage(
+        if (lang == AppLanguage.UK) "Техкарту видалено: ${card.partCode}"
+        else "Техкарта удалена: ${card.partCode}"
+      )
+    }
+  }
+
+  fun applyTechCardToMachine(card: TechCardEntity, machine: MachineEntity) {
+    val user = _currentUser.value ?: return
+    val lang = _config.value.language
+    if (user.roleEnum != UserRole.ADMIN && !canControlMachine(machine)) {
+      emitMessage(
+        if (lang == AppLanguage.UK) "Недостатньо прав для керування верстатом ${machine.code}"
+        else "Недостаточно прав для управления станком ${machine.code}"
+      )
+      return
+    }
+    viewModelScope.launch {
+      val now = System.currentTimeMillis()
+      val ver = card.programVersion.trim().removePrefix("v").removePrefix("V").ifBlank { "1.0" }
+      val updatedMachine =
+        machine.copy(
+          programNumber = "${card.programNumber} v$ver",
+          setupNotes = card.setupNotes.ifBlank { machine.setupNotes },
+          drawingPhotoPath = card.drawingPhotoPath.ifBlank { machine.drawingPhotoPath },
+          setupTargetMin = card.setupTargetMin.coerceIn(1, 600),
+          cycleTimeSec = card.cycleTimeSec.coerceIn(1, 86_400),
+          updatedAt = now,
+          version = machine.version + 1L,
+        )
+      db.machineDao().upsert(updatedMachine)
+
+      val activeOrder = db.productionOrderDao().getForMachine(machine.id).firstOrNull { it.status == "ACTIVE" }
+      if (activeOrder != null) {
+        db.productionOrderDao().upsert(
+          activeOrder.copy(
+            programNumber = "${card.programNumber} v$ver",
+            setupNotes = card.setupNotes.ifBlank { activeOrder.setupNotes },
+            drawingPhotoPath = card.drawingPhotoPath.ifBlank { activeOrder.drawingPhotoPath },
+            setupTargetMin = card.setupTargetMin.coerceIn(1, 600),
+            cycleTimeSec = card.cycleTimeSec.coerceIn(1, 86_400),
+            updatedAt = now,
+            version = activeOrder.version + 1L,
+            synced = false,
+          )
+        )
+      }
+      logAudit("TECH_CARD_APPLY", machine.code, "${card.partCode} → ${card.programNumber} v$ver")
+      emitMessage(
+        if (lang == AppLanguage.UK) "Техкарту ${card.partCode} (v$ver) застосовано до ${machine.code}"
+        else "Техкарта ${card.partCode} (v$ver) применена к ${machine.code}"
+      )
+    }
+  }
+
+  fun completeMaintenanceTask(
+    task: MaintenanceTaskEntity,
+    machine: MachineEntity?,
+    note: String = "",
+  ) {
+    val user = _currentUser.value ?: return
+    val lang = _config.value.language
+    if (machine != null && user.roleEnum != UserRole.ADMIN && !canControlMachine(machine)) {
+      emitMessage(
+        if (lang == AppLanguage.UK) "Недостатньо прав для відмітки ТО"
+        else "Недостаточно прав для отметки ТО"
+      )
+      return
+    }
+    viewModelScope.launch {
+      val now = System.currentTimeMillis()
+      val currentMoto = machine?.totalMotoHours(now) ?: task.lastDoneMotoHours
+      val updated =
+        task.copy(
+          lastDoneMotoHours = currentMoto,
+          lastDoneAt = now,
+          lastDoneByName = user.fullName,
+          notes = note.trim().ifBlank { task.notes },
+          updatedAt = now,
+          version = task.version + 1L,
+          synced = false,
+        )
+      db.maintenanceDao().upsert(updated)
+      logAudit("MAINT_DONE", task.machineCode, "${task.title} @ ${"%.1f".format(currentMoto)} м/ч")
+      emitMessage(
+        if (lang == AppLanguage.UK) "ТО виконано: ${task.machineCode} (${"%.1f".format(currentMoto)} м/г)"
+        else "ТО выполнено: ${task.machineCode} (${"%.1f".format(currentMoto)} м/ч)"
+      )
+      val esc = TelegramBotFormatter::escapeHtml
+      notifyTelegramIfConfigured(
+        isEnabled = _config.value.tgNotifyPause,
+        text = "🛠 <b>${if (lang == AppLanguage.UK) "ТО ВИКОНАНО" else "ТО ВЫПОЛНЕНО"} · ${esc(task.machineCode)}</b>\n" +
+          "${esc(task.title)} (${esc(task.category)})\n" +
+          "${if (lang == AppLanguage.UK) "Мотогодини" else "Моточасы"}: <b>${"%.1f".format(currentMoto)}</b>\n" +
+          "${if (lang == AppLanguage.UK) "Виконавець" else "Исполнитель"}: ${esc(user.fullName)}",
+      )
+      ToolAndMaintenanceAlertCoordinator.checkAndDispatch(getApplication(), db, prefs)
+    }
+  }
+
+  fun deleteMaintenanceTask(task: MaintenanceTaskEntity) {
+    val user = _currentUser.value ?: return
+    val lang = _config.value.language
+    if (user.roleEnum != UserRole.ADMIN) {
+      emitMessage(
+        if (lang == AppLanguage.UK) "Видалення регламентів ТО доступне лише адміністратору"
+        else "Удаление регламентов ТО доступно только администратору"
+      )
+      return
+    }
+    viewModelScope.launch {
+      db.maintenanceDao().deleteById(task.id)
+      logAudit("MAINT_DELETE", task.machineCode, task.title)
+      emitMessage(if (lang == AppLanguage.UK) "Регламент ТО видалено" else "Регламент ТО удалён")
+    }
+  }
+
   // ---- Shift Handover Summary Log ----
 
   fun recordShiftHandover(shiftLabel: String, handoverToName: String, note: String) {
@@ -1904,6 +2644,17 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
       emitMessage(
         if (lang == AppLanguage.UK) "Здачу зміни зафіксовано" else "Сдача смены зафиксирована"
       )
+      val esc = TelegramBotFormatter::escapeHtml
+      val tgText =
+        buildString {
+          appendLine("📋 <b>${if (lang == AppLanguage.UK) "ЗДАЧА ЗМІНИ" else "СДАЧА СМЕНЫ"} · ${esc(record.shiftLabel)}</b>")
+          appendLine("──────────────────")
+          appendLine("👤 ${if (lang == AppLanguage.UK) "Здав" else "Сдал"}: <b>${esc(record.handoverFromName)}</b> → Прийняв: <b>${esc(record.handoverToName.ifBlank { "-" })}</b>")
+          appendLine("📦 ${if (lang == AppLanguage.UK) "Випуск" else "Выпуск"}: <b>${record.producedQty} шт</b> · Брак: <b>${record.scrapQty} шт</b>")
+          appendLine("⏱ Простоїв: ${record.downtimeCount} · SOS: ${record.openSosCount}")
+          if (record.note.isNotBlank()) appendLine("📝 <i>${esc(record.note)}</i>")
+        }
+      notifyTelegramIfConfigured(_config.value.tgNotifyShiftReport, tgText)
     }
   }
 
@@ -1982,6 +2733,7 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
           _config.value = updatedCfg
           prefs.saveConfig(updatedCfg)
           _syncState.value = SyncStateKind.SYNCED
+          ToolAndMaintenanceAlertCoordinator.checkAndDispatch(getApplication(), db, prefs)
           if (!silent) {
             logAudit(
               "SYNC_OK",
@@ -2107,7 +2859,7 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
             chatId = cfg.telegramChatId.ifBlank { cfg.telegramAdminId },
             text = text,
             htmlMode = true,
-            replyMarkupJson = TelegramBotFormatter.replyKeyboard(cfg.language),
+            replyMarkupJson = TelegramBotFormatter.quickNavInlineKeyboard(cfg.language),
           )
       ) {
         is NetworkResult.Success -> {
@@ -2135,7 +2887,7 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
             chatId = cfg.telegramChatId.ifBlank { cfg.telegramAdminId },
             text = text,
             htmlMode = true,
-            replyMarkupJson = TelegramBotFormatter.replyKeyboard(cfg.language),
+            replyMarkupJson = TelegramBotFormatter.quickNavInlineKeyboard(cfg.language),
           )
       ) {
         is NetworkResult.Success -> {
@@ -2145,6 +2897,136 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
         is NetworkResult.Error -> emitMessage(res.messageRu)
       }
     }
+  }
+
+  fun sendMachineReportToTelegram(machine: MachineEntity) {
+    val cfg = _config.value
+    val uk = cfg.language == AppLanguage.UK
+    val user = _currentUser.value
+    val targetChat = cfg.telegramChatId.ifBlank { cfg.telegramAdminId }
+    if (cfg.telegramBotToken.isBlank() || targetChat.isBlank()) {
+      emitMessage(
+        if (uk) "Налаштуйте Telegram-бот у розділі «Ще»"
+        else "Настройте Telegram-бот в разделе «Ещё»"
+      )
+      return
+    }
+    viewModelScope.launch {
+      val now = System.currentTimeMillis()
+      val freshMachine = db.machineDao().getById(machine.id) ?: machine
+      val operatorName =
+        freshMachine.assignedOperatorId?.let { id -> db.employeeDao().getById(id)?.fullName }.orEmpty()
+      val queuedCount = db.productionOrderDao().getForMachine(freshMachine.id).count { it.status == "QUEUED" }
+      val openSosCount =
+        db.sosDao().getAll().count { it.machineId == freshMachine.id && it.statusEnum == SosStatus.OPEN }
+      val maintTasks = db.maintenanceDao().getForMachine(freshMachine.id)
+      val evaluatedMaint =
+        com.example.domain.PlanningAndMaintenanceEngine.evaluateAllMaintenanceTasks(
+          tasks = maintTasks,
+          machines = listOf(freshMachine),
+          nowMillis = now,
+        )
+      val text =
+        TelegramBotFormatter.formatMachineDetail(
+          machine = freshMachine,
+          operatorName = operatorName,
+          queuedOrdersCount = queuedCount,
+          openSosCount = openSosCount,
+          evaluatedMaint = evaluatedMaint,
+          nowMillis = now,
+          lang = cfg.language,
+          senderName = user?.fullName.orEmpty(),
+        )
+      when (
+        val res =
+          TelegramBotClient.sendMessage(
+            botToken = cfg.telegramBotToken,
+            chatId = targetChat,
+            text = text,
+            htmlMode = true,
+            replyMarkupJson = TelegramBotFormatter.quickNavInlineKeyboard(cfg.language),
+          )
+      ) {
+        is NetworkResult.Success -> {
+          logAudit("TG_MACHINE_INFO", freshMachine.code, "Отправлена сводка по станку в Telegram")
+          emitMessage(
+            if (uk) "Зведення ${freshMachine.code} надіслано в Telegram"
+            else "Сводка ${freshMachine.code} отправлена в Telegram"
+          )
+        }
+        is NetworkResult.Error -> emitMessage(res.messageRu)
+      }
+    }
+  }
+
+  private suspend fun startMachineFromTelegram(m: MachineEntity, senderName: String, now: Long) {
+    val openDt = db.downtimeDao().getOpenForMachine(m.id)
+    if (openDt != null) {
+      val durSec = ((now - openDt.startedAt) / 1000L).coerceAtLeast(0L)
+      db.downtimeDao().upsert(openDt.copy(endedAt = now, durationSec = durSec, synced = false))
+    }
+    db.machineDao().upsert(
+      m.copy(
+        status = MachineStatus.RUNNING.name,
+        seriesStartMillis = if (m.seriesStartMillis == 0L) now else m.seriesStartMillis,
+        lastTickMillis = now,
+        setupElapsedMillis = m.currentSetupMillis(now),
+        setupStartedAtMillis = 0L,
+        currentDowntimeReasonCode = null,
+        updatedAt = now,
+        updatedByDeviceId = "tg-bot",
+        version = m.version + 1,
+      )
+    )
+    logAudit("TG_START_MACHINE", m.code, "Запущено через Telegram: $senderName")
+  }
+
+  private suspend fun pauseMachineFromTelegram(
+    m: MachineEntity,
+    note: String,
+    senderName: String,
+    now: Long,
+  ) {
+    val elapsed = m.currentElapsedRunMillis(now)
+    db.machineDao().upsert(
+      m.copy(
+        status = MachineStatus.PAUSED.name,
+        elapsedRunMillis = elapsed,
+        lastTickMillis = now,
+        currentDowntimeReasonCode = 11,
+        updatedAt = now,
+        updatedByDeviceId = "tg-bot",
+        version = m.version + 1,
+      )
+    )
+    val openDt = db.downtimeDao().getOpenForMachine(m.id)
+    if (openDt != null) {
+      val durSec = ((now - openDt.startedAt) / 1000L).coerceAtLeast(0L)
+      db.downtimeDao().upsert(openDt.copy(endedAt = now, durationSec = durSec, synced = false))
+    }
+    db.downtimeDao().upsert(
+      DowntimeEventEntity(
+        id = UUID.randomUUID().toString(),
+        machineId = m.id,
+        machineCode = m.code,
+        reasonCode = 11,
+        reasonLabel = DowntimeCatalog.labelFor(11),
+        note = note,
+        startedAt = now,
+        operatorName = "TG: $senderName",
+      )
+    )
+    logAudit("TG_PAUSE_MACHINE", m.code, "Пауза через Telegram ($senderName): $note")
+  }
+
+  private suspend fun pauseAllFromTelegram(senderName: String, now: Long, uk: Boolean): Int {
+    val running = db.machineDao().getAll().filter { it.statusEnum == MachineStatus.RUNNING }
+    val note = if (uk) "Масова пауза з Telegram" else "Массовая пауза из Telegram"
+    for (m in running) {
+      pauseMachineFromTelegram(m, note, senderName, now)
+    }
+    logAudit("TG_PAUSE_ALL", "Цех", "Остановлено через Telegram ($senderName): ${running.size}")
+    return running.size
   }
 
   private suspend fun handleTelegramUpdate(update: TelegramUpdate) {
@@ -2157,18 +3039,39 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
       isAdminSender ||
         (adminId.isNotEmpty() && update.chatId == adminId) ||
         (reportChatId.isNotEmpty() && update.chatId == reportChatId)
-    if (!isAllowedChat) return
+    if (!isAllowedChat) {
+      if (update.isCallback && update.callbackQueryId.isNotBlank()) {
+        TelegramBotClient.answerCallbackQuery(token, update.callbackQueryId)
+      }
+      return
+    }
 
     val lang = cfg.language
     val uk = lang == AppLanguage.UK
     val now = System.currentTimeMillis()
-    val replyKb = TelegramBotFormatter.replyKeyboard(lang)
-    val cmd = TelegramBotFormatter.parseCommand(update.text)
+    val cmd =
+      if (update.isCallback) TelegramBotFormatter.parseCallbackData(update.callbackData)
+      else TelegramBotFormatter.parseCommand(update.text)
 
-    val replyText: String? =
-      when (cmd) {
-        TelegramBotCommand.Help -> TelegramBotFormatter.formatHelpMenu(cfg.workshopName, lang)
-        TelegramBotCommand.Status -> {
+    var replyText: String? = null
+    var replyMarkup: org.json.JSONObject? = null
+    var callbackToast = ""
+    var callbackAlert = false
+
+    val deniedMsg =
+      if (uk) "Команда керування доступна лише адміністратору (Admin ID)."
+      else "Команда управления доступна только администратору (Admin ID)."
+
+    when (cmd) {
+      TelegramBotCommand.Help -> {
+        replyText = TelegramBotFormatter.formatHelpMenu(cfg.workshopName, lang)
+        replyMarkup =
+          if (update.isCallback) TelegramBotFormatter.quickNavInlineKeyboard(lang)
+          else TelegramBotFormatter.replyKeyboard(lang)
+      }
+
+      TelegramBotCommand.Status -> {
+        replyText =
           TelegramBotFormatter.formatStatusDashboard(
             workshopName = cfg.workshopName,
             machines = db.machineDao().getAll(),
@@ -2177,31 +3080,60 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
             nowMillis = now,
             lang = lang,
           )
-        }
-        TelegramBotCommand.Machines -> {
-          TelegramBotFormatter.formatMachinesList(db.machineDao().getAll(), now, lang)
-        }
-        TelegramBotCommand.Sos -> {
-          TelegramBotFormatter.formatSosList(db.sosDao().getAll(), now, lang)
-        }
-        TelegramBotCommand.Stock -> {
-          TelegramBotFormatter.formatLowStockReport(db.inventoryDao().getAllItems(), lang)
-        }
-        TelegramBotCommand.ToolWear -> {
-          val forecasts =
-            ToolWearEngine.computeForecast(
-              db.machineDao().getAll(),
-              db.inventoryDao().getAllItems(),
-              db.inventoryDao().getAllMovements(),
-              now,
-            )
-          TelegramBotFormatter.formatToolWearReport(forecasts, lang)
-        }
-        TelegramBotCommand.Report -> {
-          val machines = db.machineDao().getAll()
-          val inv = db.inventoryDao().getAllItems()
-          val mv = db.inventoryDao().getAllMovements()
-          val forecasts = ToolWearEngine.computeForecast(machines, inv, mv, now)
+        replyMarkup = TelegramBotFormatter.quickNavInlineKeyboard(lang)
+      }
+
+      TelegramBotCommand.Machines -> {
+        replyText = TelegramBotFormatter.formatMachinesList(db.machineDao().getAll(), now, lang)
+        replyMarkup = TelegramBotFormatter.quickNavInlineKeyboard(lang)
+      }
+
+      TelegramBotCommand.Control -> {
+        val machines = db.machineDao().getAll()
+        val sos = db.sosDao().getAll()
+        replyText = TelegramBotFormatter.formatControlPanel(cfg.workshopName, machines, sos, now, lang)
+        replyMarkup = TelegramBotFormatter.controlPanelInlineKeyboard(machines, sos, confirmPauseAll = false, lang = lang)
+      }
+
+      TelegramBotCommand.Sos -> {
+        val sos = db.sosDao().getAll()
+        replyText = TelegramBotFormatter.formatSosList(sos, now, lang)
+        replyMarkup = TelegramBotFormatter.sosInlineKeyboard(sos, lang)
+      }
+
+      TelegramBotCommand.Stock -> {
+        replyText = TelegramBotFormatter.formatLowStockReport(db.inventoryDao().getAllItems(), lang)
+        replyMarkup = TelegramBotFormatter.quickNavInlineKeyboard(lang)
+      }
+
+      TelegramBotCommand.Otk -> {
+        replyText =
+          TelegramBotFormatter.formatOtkReport(
+            inspections = db.qualityInspectionDao().getAll(),
+            defects = db.defectDao().getAll(),
+            lang = lang,
+          )
+        replyMarkup = TelegramBotFormatter.quickNavInlineKeyboard(lang)
+      }
+
+      TelegramBotCommand.ToolWear -> {
+        val forecasts =
+          ToolWearEngine.computeForecast(
+            db.machineDao().getAll(),
+            db.inventoryDao().getAllItems(),
+            db.inventoryDao().getAllMovements(),
+            now,
+          )
+        replyText = TelegramBotFormatter.formatToolWearReport(forecasts, lang)
+        replyMarkup = TelegramBotFormatter.quickNavInlineKeyboard(lang)
+      }
+
+      TelegramBotCommand.Report -> {
+        val machines = db.machineDao().getAll()
+        val inv = db.inventoryDao().getAllItems()
+        val mv = db.inventoryDao().getAllMovements()
+        val forecasts = ToolWearEngine.computeForecast(machines, inv, mv, now)
+        replyText =
           TelegramBotFormatter.formatShiftReport(
             workshopName = cfg.workshopName,
             machines = machines,
@@ -2211,158 +3143,243 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
             nowMillis = now,
             lang = lang,
           )
-        }
-        is TelegramBotCommand.StartMachine -> {
-          if (!isAdminSender) {
-            logAudit("TG_DENIED", "start_machine", "Unauthorized user ${update.senderUserId}")
-            "⛔ ${if (uk) "Команда керування доступна лише адміністратору (Admin ID)." else "Команда управления доступна только администратору (Admin ID)."}"
-          } else if (cmd.code.isBlank()) {
-            if (uk) "Формат: <code>/start_machine ЧПУ-01</code>" else "Формат: <code>/start_machine ЧПУ-01</code>"
-          } else {
-            val m = db.machineDao().getAll().firstOrNull { it.code.equals(cmd.code, ignoreCase = true) || it.id.equals(cmd.code, ignoreCase = true) }
-            if (m == null) {
-              "⚠️ ${if (uk) "Верстат не знайдено" else "Станок не найден"}: <code>${TelegramBotFormatter.escapeHtml(cmd.code)}</code>"
-            } else {
-              val openDt = db.downtimeDao().getOpenForMachine(m.id)
-              if (openDt != null) {
-                val durSec = ((now - openDt.startedAt) / 1000L).coerceAtLeast(0L)
-                db.downtimeDao().upsert(openDt.copy(endedAt = now, durationSec = durSec, synced = false))
-              }
-              db.machineDao().upsert(
-                m.copy(
-                  status = MachineStatus.RUNNING.name,
-                  seriesStartMillis = if (m.seriesStartMillis == 0L) now else m.seriesStartMillis,
-                  lastTickMillis = now,
-                  currentDowntimeReasonCode = null,
-                  updatedAt = now,
-                  updatedByDeviceId = "tg-bot",
-                  version = m.version + 1,
-                )
-              )
-              logAudit("TG_START_MACHINE", m.code, "Запущено через Telegram адміном ${update.senderName}")
-              "🟢 <b>${TelegramBotFormatter.escapeHtml(m.code)}</b> — ${if (uk) "запущено через Telegram" else "запущен через Telegram"}"
-            }
-          }
-        }
-        is TelegramBotCommand.PauseMachine -> {
-          if (!isAdminSender) {
-            logAudit("TG_DENIED", "pause", "Unauthorized user ${update.senderUserId}")
-            "⛔ ${if (uk) "Команда керування доступна лише адміністратору (Admin ID)." else "Команда управления доступна только администратору (Admin ID)."}"
-          } else if (cmd.code.isBlank()) {
-            if (uk) "Формат: <code>/pause ЧПУ-01 причина</code>" else "Формат: <code>/pause ЧПУ-01 причина</code>"
-          } else {
-            val m = db.machineDao().getAll().firstOrNull { it.code.equals(cmd.code, ignoreCase = true) || it.id.equals(cmd.code, ignoreCase = true) }
-            if (m == null) {
-              "⚠️ ${if (uk) "Верстат не знайдено" else "Станок не найден"}: <code>${TelegramBotFormatter.escapeHtml(cmd.code)}</code>"
-            } else {
-              val note = cmd.reasonNote.ifBlank { if (uk) "Пауза з Telegram" else "Пауза из Telegram" }
-              val elapsed = m.currentElapsedRunMillis(now)
-              db.machineDao().upsert(
-                m.copy(
-                  status = MachineStatus.PAUSED.name,
-                  elapsedRunMillis = elapsed,
-                  lastTickMillis = now,
-                  currentDowntimeReasonCode = 11,
-                  updatedAt = now,
-                  updatedByDeviceId = "tg-bot",
-                  version = m.version + 1,
-                )
-              )
-              val openDt = db.downtimeDao().getOpenForMachine(m.id)
-              if (openDt != null) {
-                val durSec = ((now - openDt.startedAt) / 1000L).coerceAtLeast(0L)
-                db.downtimeDao().upsert(openDt.copy(endedAt = now, durationSec = durSec, synced = false))
-              }
-              db.downtimeDao().upsert(
-                DowntimeEventEntity(
-                  id = UUID.randomUUID().toString(),
-                  machineId = m.id,
-                  machineCode = m.code,
-                  reasonCode = 11,
-                  reasonLabel = DowntimeCatalog.labelFor(11),
-                  note = note,
-                  startedAt = now,
-                  operatorName = "TG: ${update.senderName}",
-                )
-              )
-              logAudit("TG_PAUSE_MACHINE", m.code, "Пауза через Telegram: $note")
-              "🟡 <b>${TelegramBotFormatter.escapeHtml(m.code)}</b> — ${if (uk) "зупинено (пауза)" else "остановлен (пауза)"}\n<i>${TelegramBotFormatter.escapeHtml(note)}</i>"
-            }
-          }
-        }
-        TelegramBotCommand.PauseAll -> {
-          if (!isAdminSender) {
-            logAudit("TG_DENIED", "pause_all", "Unauthorized user ${update.senderUserId}")
-            "⛔ ${if (uk) "Команда керування доступна лише адміністратору (Admin ID)." else "Команда управления доступна только администратору (Admin ID)."}"
-          } else {
-            val running = db.machineDao().getAll().filter { it.statusEnum == MachineStatus.RUNNING }
-            for (m in running) {
-              db.machineDao().upsert(
-                m.copy(
-                  status = MachineStatus.PAUSED.name,
-                  elapsedRunMillis = m.currentElapsedRunMillis(now),
-                  lastTickMillis = now,
-                  currentDowntimeReasonCode = 11,
-                  updatedAt = now,
-                  updatedByDeviceId = "tg-bot",
-                  version = m.version + 1,
-                )
-              )
-              db.downtimeDao().upsert(
-                DowntimeEventEntity(
-                  id = UUID.randomUUID().toString(),
-                  machineId = m.id,
-                  machineCode = m.code,
-                  reasonCode = 11,
-                  reasonLabel = DowntimeCatalog.labelFor(11),
-                  note = if (uk) "Масова пауза з Telegram" else "Массовая пауза из Telegram",
-                  startedAt = now,
-                  operatorName = "TG: ${update.senderName}",
-                )
-              )
-            }
-            logAudit("TG_PAUSE_ALL", "Цех", "Остановлено через Telegram: ${running.size}")
-            "🛑 <b>${if (uk) "Масова пауза виконана" else "Массовая пауза выполнена"}</b>\n${if (uk) "Зупинено верстатів" else "Остановлено станков"}: <b>${running.size}</b>"
-          }
-        }
-        is TelegramBotCommand.AcceptSos -> {
-          if (!isAdminSender) {
-            logAudit("TG_DENIED", "accept_sos", "Unauthorized user ${update.senderUserId}")
-            "⛔ ${if (uk) "Прийняття SOS з бота доступне лише адміністратору." else "Принятие SOS из бота доступно только администратору."}"
-          } else {
-            val openAlerts = db.sosDao().getAll().filter { it.statusEnum == SosStatus.OPEN }
-            val target =
-              if (cmd.idPrefix.isBlank()) openAlerts.firstOrNull()
-              else openAlerts.firstOrNull { it.id.endsWith(cmd.idPrefix, ignoreCase = true) || it.id.startsWith(cmd.idPrefix, ignoreCase = true) }
-            if (target == null) {
-              "✅ ${if (uk) "Відкритого SOS за таким ID не знайдено." else "Открытого SOS по такому ID не найдено."}"
-            } else {
-              val reactionSec = ((now - target.createdAt) / 1000L).coerceAtLeast(0L)
-              db.sosDao().upsert(
-                target.copy(
-                  acceptedByName = "TG: ${update.senderName.ifBlank { "Admin" }}",
-                  acceptedAt = now,
-                  responseTimeSec = reactionSec,
-                  status = SosStatus.ACCEPTED.name,
-                  synced = false,
-                )
-              )
-              logAudit("TG_SOS_ACCEPTED", target.machineName, "Прийнято через Telegram за ${FormatUtils.formatDurationShortSec(reactionSec)}")
-              "✅ <b>SOS ${if (uk) "прийнято" else "принят"}</b> · ${TelegramBotFormatter.escapeHtml(target.machineName)}\n⏱ ${if (uk) "Реакція" else "Реакция"}: <b>${FormatUtils.formatDurationShortSec(reactionSec)}</b>"
-            }
-          }
-        }
-        is TelegramBotCommand.Unknown -> null
+        replyMarkup = TelegramBotFormatter.quickNavInlineKeyboard(lang)
       }
 
-    if (replyText != null) {
-      TelegramBotClient.sendMessage(
+      TelegramBotCommand.Kpi -> {
+        replyText =
+          TelegramBotFormatter.formatKpiSummary(
+            workshopName = cfg.workshopName,
+            machines = db.machineDao().getAll(),
+            sosAlerts = db.sosDao().getAll(),
+            handovers = db.shiftHandoverDao().getAll(),
+            nowMillis = now,
+            lang = lang,
+          )
+        replyMarkup = TelegramBotFormatter.quickNavInlineKeyboard(lang)
+      }
+
+      is TelegramBotCommand.MachineInfo -> {
+        val m = db.machineDao().getAll().firstOrNull { it.id == cmd.id || it.code.equals(cmd.id, ignoreCase = true) }
+        if (m == null) {
+          callbackToast = if (uk) "Верстат не знайдено" else "Станок не найден"
+        } else {
+          val runStr = FormatUtils.formatDurationHms(m.currentElapsedRunMillis(now))
+          callbackToast =
+            "${m.code}: ${m.statusEnum.localizedLabel(lang)} · ${m.completedQty}/${m.targetQty} · $runStr"
+          callbackAlert = true
+        }
+      }
+
+      is TelegramBotCommand.StartMachine -> {
+        if (!isAdminSender) {
+          logAudit("TG_DENIED", "start_machine", "Unauthorized user ${update.senderUserId}")
+          replyText = "⛔ $deniedMsg"
+        } else if (cmd.code.isBlank()) {
+          replyText = "Формат: <code>/start_machine ЧПУ-01</code>"
+        } else {
+          val m =
+            db.machineDao().getAll().firstOrNull {
+              it.code.equals(cmd.code, ignoreCase = true) || it.id.equals(cmd.code, ignoreCase = true)
+            }
+          if (m == null) {
+            replyText = "⚠️ ${if (uk) "Верстат не знайдено" else "Станок не найден"}: <code>${TelegramBotFormatter.escapeHtml(cmd.code)}</code>"
+          } else {
+            startMachineFromTelegram(m, update.senderName, now)
+            replyText = "🟢 <b>${TelegramBotFormatter.escapeHtml(m.code)}</b> — ${if (uk) "запущено через Telegram" else "запущен через Telegram"}"
+            replyMarkup = TelegramBotFormatter.quickNavInlineKeyboard(lang)
+          }
+        }
+      }
+
+      is TelegramBotCommand.StartMachineById -> {
+        if (!isAdminSender) {
+          logAudit("TG_DENIED", "start_machine_btn", "Unauthorized user ${update.senderUserId}")
+          callbackToast = "⛔ $deniedMsg"
+          callbackAlert = true
+        } else {
+          val m = db.machineDao().getAll().firstOrNull { it.id == cmd.id }
+          if (m != null) {
+            startMachineFromTelegram(m, update.senderName, now)
+            callbackToast = "🟢 ${m.code}: ${if (uk) "запущено" else "запущен"}"
+          } else {
+            callbackToast = if (uk) "Верстат не знайдено" else "Станок не найден"
+          }
+          val machines = db.machineDao().getAll()
+          val sos = db.sosDao().getAll()
+          replyText = TelegramBotFormatter.formatControlPanel(cfg.workshopName, machines, sos, now, lang)
+          replyMarkup = TelegramBotFormatter.controlPanelInlineKeyboard(machines, sos, confirmPauseAll = false, lang = lang)
+        }
+      }
+
+      is TelegramBotCommand.PauseMachine -> {
+        if (!isAdminSender) {
+          logAudit("TG_DENIED", "pause", "Unauthorized user ${update.senderUserId}")
+          replyText = "⛔ $deniedMsg"
+        } else if (cmd.code.isBlank()) {
+          replyText = "Формат: <code>/pause ЧПУ-01 причина</code>"
+        } else {
+          val m =
+            db.machineDao().getAll().firstOrNull {
+              it.code.equals(cmd.code, ignoreCase = true) || it.id.equals(cmd.code, ignoreCase = true)
+            }
+          if (m == null) {
+            replyText = "⚠️ ${if (uk) "Верстат не знайдено" else "Станок не найден"}: <code>${TelegramBotFormatter.escapeHtml(cmd.code)}</code>"
+          } else {
+            val note = cmd.reasonNote.ifBlank { if (uk) "Пауза з Telegram" else "Пауза из Telegram" }
+            pauseMachineFromTelegram(m, note, update.senderName, now)
+            replyText = "🟡 <b>${TelegramBotFormatter.escapeHtml(m.code)}</b> — ${if (uk) "зупинено (пауза)" else "остановлен (пауза)"}\n<i>${TelegramBotFormatter.escapeHtml(note)}</i>"
+            replyMarkup = TelegramBotFormatter.quickNavInlineKeyboard(lang)
+          }
+        }
+      }
+
+      is TelegramBotCommand.PauseMachineById -> {
+        if (!isAdminSender) {
+          logAudit("TG_DENIED", "pause_machine_btn", "Unauthorized user ${update.senderUserId}")
+          callbackToast = "⛔ $deniedMsg"
+          callbackAlert = true
+        } else {
+          val m = db.machineDao().getAll().firstOrNull { it.id == cmd.id }
+          if (m != null) {
+            val note = if (uk) "Пауза з Telegram" else "Пауза из Telegram"
+            pauseMachineFromTelegram(m, note, update.senderName, now)
+            callbackToast = "🟡 ${m.code}: ${if (uk) "пауза" else "пауза"}"
+          } else {
+            callbackToast = if (uk) "Верстат не знайдено" else "Станок не найден"
+          }
+          val machines = db.machineDao().getAll()
+          val sos = db.sosDao().getAll()
+          replyText = TelegramBotFormatter.formatControlPanel(cfg.workshopName, machines, sos, now, lang)
+          replyMarkup = TelegramBotFormatter.controlPanelInlineKeyboard(machines, sos, confirmPauseAll = false, lang = lang)
+        }
+      }
+
+      TelegramBotCommand.PauseAllAsk -> {
+        if (!isAdminSender) {
+          logAudit("TG_DENIED", "pause_all_ask", "Unauthorized user ${update.senderUserId}")
+          callbackToast = "⛔ $deniedMsg"
+          callbackAlert = true
+        } else {
+          val machines = db.machineDao().getAll()
+          val sos = db.sosDao().getAll()
+          replyText = TelegramBotFormatter.formatControlPanel(cfg.workshopName, machines, sos, now, lang, confirmPauseAll = true)
+          replyMarkup = TelegramBotFormatter.controlPanelInlineKeyboard(machines, sos, confirmPauseAll = true, lang = lang)
+        }
+      }
+
+      TelegramBotCommand.PauseAllConfirm,
+      TelegramBotCommand.PauseAll -> {
+        if (!isAdminSender) {
+          logAudit("TG_DENIED", "pause_all", "Unauthorized user ${update.senderUserId}")
+          if (update.isCallback) {
+            callbackToast = "⛔ $deniedMsg"
+            callbackAlert = true
+          } else {
+            replyText = "⛔ $deniedMsg"
+          }
+        } else {
+          val count = pauseAllFromTelegram(update.senderName, now, uk)
+          if (update.isCallback) {
+            callbackToast = "🛑 ${if (uk) "Зупинено верстатів" else "Остановлено станков"}: $count"
+            val machines = db.machineDao().getAll()
+            val sos = db.sosDao().getAll()
+            replyText = TelegramBotFormatter.formatControlPanel(cfg.workshopName, machines, sos, now, lang)
+            replyMarkup = TelegramBotFormatter.controlPanelInlineKeyboard(machines, sos, confirmPauseAll = false, lang = lang)
+          } else {
+            replyText = "🛑 <b>${if (uk) "Масова пауза виконана" else "Массовая пауза выполнена"}</b>\n${if (uk) "Зупинено верстатів" else "Остановлено станков"}: <b>$count</b>"
+            replyMarkup = TelegramBotFormatter.quickNavInlineKeyboard(lang)
+          }
+        }
+      }
+
+      is TelegramBotCommand.AcceptSos,
+      is TelegramBotCommand.AcceptSosById -> {
+        val prefix =
+          when (cmd) {
+            is TelegramBotCommand.AcceptSos -> cmd.idPrefix
+            is TelegramBotCommand.AcceptSosById -> cmd.idPrefix
+            else -> ""
+          }
+        if (!isAdminSender) {
+          logAudit("TG_DENIED", "accept_sos", "Unauthorized user ${update.senderUserId}")
+          if (update.isCallback) {
+            callbackToast = "⛔ $deniedMsg"
+            callbackAlert = true
+          } else {
+            replyText = "⛔ ${if (uk) "Прийняття SOS з бота доступне лише адміністратору." else "Принятие SOS из бота доступно только администратору."}"
+          }
+        } else {
+          val openAlerts = db.sosDao().getAll().filter { it.statusEnum == SosStatus.OPEN }
+          val target =
+            if (prefix.isBlank()) openAlerts.firstOrNull()
+            else openAlerts.firstOrNull { it.id.endsWith(prefix, ignoreCase = true) || it.id.startsWith(prefix, ignoreCase = true) }
+          if (target == null) {
+            if (update.isCallback) {
+              callbackToast = if (uk) "SOS вже оброблено" else "SOS уже обработан"
+            } else {
+              replyText = "✅ ${if (uk) "Відкритого SOS за таким ID не знайдено." else "Открытого SOS по такому ID не найдено."}"
+            }
+          } else {
+            val reactionSec = ((now - target.createdAt) / 1000L).coerceAtLeast(0L)
+            db.sosDao().upsert(
+              target.copy(
+                acceptedByName = "TG: ${update.senderName.ifBlank { "Admin" }}",
+                acceptedAt = now,
+                responseTimeSec = reactionSec,
+                status = SosStatus.ACCEPTED.name,
+                synced = false,
+              )
+            )
+            logAudit("TG_SOS_ACCEPTED", target.machineName, "Прийнято через Telegram за ${FormatUtils.formatDurationShortSec(reactionSec)}")
+            if (update.isCallback) {
+              callbackToast = "✅ SOS ${target.machineName}: ${FormatUtils.formatDurationShortSec(reactionSec, lang)}"
+              val sos = db.sosDao().getAll()
+              replyText = TelegramBotFormatter.formatSosList(sos, now, lang)
+              replyMarkup = TelegramBotFormatter.sosInlineKeyboard(sos, lang)
+            } else {
+              replyText = "✅ <b>SOS ${if (uk) "прийнято" else "принят"}</b> · ${TelegramBotFormatter.escapeHtml(target.machineName)}\n⏱ ${if (uk) "Реакція" else "Реакция"}: <b>${FormatUtils.formatDurationShortSec(reactionSec)}</b>"
+              replyMarkup = TelegramBotFormatter.sosInlineKeyboard(db.sosDao().getAll(), lang)
+            }
+          }
+        }
+      }
+
+      is TelegramBotCommand.Unknown -> {
+        if (update.isCallback) {
+          callbackToast = if (uk) "Невідома кнопка" else "Неизвестная кнопка"
+        }
+      }
+    }
+
+    if (update.isCallback && update.callbackQueryId.isNotBlank()) {
+      TelegramBotClient.answerCallbackQuery(
         botToken = token,
-        chatId = update.chatId,
-        text = replyText,
-        htmlMode = true,
-        replyMarkupJson = replyKb,
+        callbackQueryId = update.callbackQueryId,
+        text = callbackToast,
+        showAlert = callbackAlert,
       )
+    }
+
+    if (replyText != null) {
+      if (update.isCallback && update.messageId > 0L) {
+        TelegramBotClient.editMessageText(
+          botToken = token,
+          chatId = update.chatId,
+          messageId = update.messageId,
+          text = replyText,
+          htmlMode = true,
+          replyMarkupJson = replyMarkup ?: TelegramBotFormatter.quickNavInlineKeyboard(lang),
+        )
+      } else {
+        TelegramBotClient.sendMessage(
+          botToken = token,
+          chatId = update.chatId,
+          text = replyText,
+          htmlMode = true,
+          replyMarkupJson = replyMarkup ?: TelegramBotFormatter.replyKeyboard(lang),
+        )
+      }
     }
   }
 
@@ -2470,12 +3487,13 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
           ShiftChecklistHelper.items
             .filter { (results[it.key] ?: CheckItemResult.OK) != CheckItemResult.OK }
             .joinToString(", ") { "${it.title(lang)} (${results[it.key]?.label(lang)})" }
+        val esc = TelegramBotFormatter::escapeHtml
         val tgText =
           buildString {
-            appendLine(if (overall == "FAILED") "🚨 Чек-лист НЕ пройдено: ${machine.code}" else "⚠️ Зауваження чек-листа: ${machine.code}")
-            appendLine("Оператор: ${user.fullName}")
-            if (issues.isNotBlank()) appendLine("Пункти: $issues")
-            if (note.isNotBlank()) appendLine("Коментар: $note")
+            appendLine(if (overall == "FAILED") "🚨 <b>Чек-лист НЕ пройдено: ${esc(machine.code)}</b>" else "⚠️ <b>Зауваження чек-листа: ${esc(machine.code)}</b>")
+            appendLine("Оператор: ${esc(user.fullName)}")
+            if (issues.isNotBlank()) appendLine("Пункти: ${esc(issues)}")
+            if (note.isNotBlank()) appendLine("Коментар: <i>${esc(note)}</i>")
           }
         notifyTelegramIfConfigured(_config.value.tgNotifyPause, tgText)
       }
@@ -2510,6 +3528,8 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
       inventoryMovements = db.inventoryDao().getAllMovements(),
       shiftChecklists = db.shiftChecklistDao().getAll(),
       qualityInspections = db.qualityInspectionDao().getAll(),
+      maintenanceTasks = db.maintenanceDao().getAll(),
+      techCards = db.techCardDao().getAll(),
     )
 
   private suspend fun applySnapshot(snapshot: WorkshopSnapshot) {
@@ -2528,6 +3548,8 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
     if (snapshot.inventoryMovements.isNotEmpty()) db.inventoryDao().insertAllMovements(snapshot.inventoryMovements)
     if (snapshot.shiftChecklists.isNotEmpty()) db.shiftChecklistDao().upsertAll(snapshot.shiftChecklists)
     if (snapshot.qualityInspections.isNotEmpty()) db.qualityInspectionDao().upsertAll(snapshot.qualityInspections)
+    if (snapshot.maintenanceTasks.isNotEmpty()) db.maintenanceDao().upsertAll(snapshot.maintenanceTasks)
+    if (snapshot.techCards.isNotEmpty()) db.techCardDao().upsertAll(snapshot.techCards)
   }
 
   private suspend fun notifyTelegramIfConfigured(isEnabled: Boolean, text: String) {
@@ -2535,7 +3557,13 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
     if (!isEnabled || cfg.telegramBotToken.isBlank()) return
     val targetChat = cfg.telegramChatId.ifBlank { cfg.telegramAdminId }
     if (targetChat.isBlank()) return
-    TelegramBotClient.sendMessage(cfg.telegramBotToken, targetChat, text)
+    TelegramBotClient.sendMessage(
+      botToken = cfg.telegramBotToken,
+      chatId = targetChat,
+      text = text,
+      htmlMode = true,
+      replyMarkupJson = TelegramBotFormatter.quickNavInlineKeyboard(cfg.language),
+    )
   }
 
   private suspend fun logAudit(action: String, target: String, details: String) {
@@ -2553,6 +3581,14 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
           details = details,
         )
       )
+  }
+
+  private fun checkToolAndMaintenanceAlertsNow() {
+    viewModelScope.launch {
+      runCatching {
+        ToolAndMaintenanceAlertCoordinator.checkAndDispatch(getApplication(), db, prefs)
+      }
+    }
   }
 
   private fun emitMessage(message: String) {

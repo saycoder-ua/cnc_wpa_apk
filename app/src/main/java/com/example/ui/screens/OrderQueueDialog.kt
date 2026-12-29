@@ -17,7 +17,9 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.SkipNext
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
@@ -35,6 +37,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -45,7 +48,9 @@ import com.example.data.LocalStrings
 import com.example.data.MachineEntity
 import com.example.data.ProductionOrderEntity
 import com.example.domain.FormatUtils
+import com.example.domain.PlanningAndMaintenanceEngine
 import com.example.ui.components.IndustrialCard
+import com.example.ui.components.PhotoAttachmentControl
 import com.example.ui.components.StatusPill
 import com.example.ui.theme.LocalCncColors
 import com.example.ui.theme.MonoFontFamily
@@ -56,9 +61,19 @@ import com.example.ui.theme.StatusRunning
 fun OrderQueueDialog(
   machine: MachineEntity,
   orders: List<ProductionOrderEntity>,
+  nowMillis: Long,
   controllable: Boolean,
   onDismiss: () -> Unit,
-  onAddOrder: (partCode: String, material: String, targetQty: Int, cycleTimeSec: Int) -> Unit,
+  onAddOrder: (
+    partCode: String,
+    material: String,
+    targetQty: Int,
+    cycleTimeSec: Int,
+    programNumber: String,
+    setupNotes: String,
+    drawingPhotoPath: String,
+    setupTargetMin: Int,
+  ) -> Unit,
   onActivateOrder: (ProductionOrderEntity) -> Unit,
   onPromoteNext: () -> Unit,
   onDeleteOrder: (String) -> Unit,
@@ -71,10 +86,19 @@ fun OrderQueueDialog(
   val (initMin, initSec) = FormatUtils.splitCycleTime(machine.cycleTimeSec)
   var cycleMinStr by remember { mutableStateOf(initMin.toString()) }
   var cycleSecStr by remember { mutableStateOf(initSec.toString()) }
+  var showSetupSection by remember { mutableStateOf(false) }
+  var programNumber by remember { mutableStateOf("") }
+  var setupNotes by remember { mutableStateOf("") }
+  var drawingPhotoPath by remember { mutableStateOf("") }
+  var setupTargetStr by remember { mutableStateOf(machine.setupTargetMin.toString()) }
 
   val activeOrders = orders.filter { it.status == "ACTIVE" }
   val queuedOrders = orders.filter { it.status == "QUEUED" }.sortedBy { it.priority }
   val doneOrders = orders.filter { it.status == "DONE" }
+
+  val etaSummary = remember(machine, orders, nowMillis / 15_000L) {
+    PlanningAndMaintenanceEngine.computeOrderEta(machine, orders, nowMillis)
+  }
 
   AlertDialog(
     onDismissRequest = onDismiss,
@@ -84,6 +108,33 @@ fun OrderQueueDialog(
         modifier = Modifier.verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(8.dp),
       ) {
+        if (etaSummary.totalQueueEtaMillis != null) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            Icon(
+              Icons.Outlined.Schedule,
+              contentDescription = null,
+              tint = if (etaSummary.isBlocked) StatusPaused else MaterialTheme.colorScheme.primary,
+              modifier = Modifier.size(16.dp),
+            )
+            val totalRemSec = ((etaSummary.totalQueueEtaMillis - nowMillis) / 1000L).coerceAtLeast(0L)
+            Text(
+              text =
+                (if (uk) "Вся черга ≈ ${FormatUtils.formatTimeShort(etaSummary.totalQueueEtaMillis)}"
+                else "Вся очередь ≈ ${FormatUtils.formatTimeShort(etaSummary.totalQueueEtaMillis)}") +
+                  " (${PlanningAndMaintenanceEngine.formatDurationCompactSec(totalRemSec, s.lang)})" +
+                  (if (etaSummary.isBlocked) {
+                    if (uk) " · пауза" else " · пауза"
+                  } else ""),
+              style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+              color = if (etaSummary.isBlocked) StatusPaused else MaterialTheme.colorScheme.primary,
+            )
+          }
+        }
+
         if (controllable && activeOrders.isNotEmpty()) {
           OutlinedButton(
             onClick = onPromoteNext,
@@ -104,9 +155,16 @@ fun OrderQueueDialog(
         }
 
         activeOrders.forEach { order ->
+          val activeEtaLabel =
+            etaSummary.activeEtaMillis?.let { etaMs ->
+              val dur = PlanningAndMaintenanceEngine.formatDurationCompactSec(etaSummary.activeRemainingSec, s.lang)
+              (if (uk) "Готово ≈ ${FormatUtils.formatTimeShort(etaMs)}" else "Готово ≈ ${FormatUtils.formatTimeShort(etaMs)}") +
+                " ($dur)"
+            }
           OrderItemCard(
             order = order,
             statusLabel = if (uk) "Активне" else "Активный",
+            etaText = activeEtaLabel,
             accent = StatusRunning,
             bg = LocalCncColors.current.runningBg,
             controllable = false,
@@ -121,10 +179,20 @@ fun OrderQueueDialog(
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
+          var cumulativeSec =
+            ((etaSummary.activeEtaMillis ?: nowMillis) - nowMillis).coerceAtLeast(0L) / 1000L
           queuedOrders.forEach { order ->
+            val remParts = (order.targetQty - order.completedQty).coerceAtLeast(0).toLong()
+            val orderSec = remParts * order.cycleTimeSec.coerceAtLeast(1).toLong()
+            cumulativeSec += orderSec
+            val etaMillis = nowMillis + cumulativeSec * 1000L
+            val etaLabel =
+              (if (uk) "Прогноз ≈ ${FormatUtils.formatTimeShort(etaMillis)}" else "Прогноз ≈ ${FormatUtils.formatTimeShort(etaMillis)}") +
+                " (${PlanningAndMaintenanceEngine.formatDurationCompactSec(orderSec, s.lang)})"
             OrderItemCard(
               order = order,
               statusLabel = if (uk) "Черга" else "Очередь",
+              etaText = etaLabel,
               accent = StatusPaused,
               bg = LocalCncColors.current.pausedBg,
               controllable = controllable,
@@ -212,6 +280,55 @@ fun OrderQueueDialog(
               modifier = Modifier.weight(1f).testTag("order_cycle_sec_input"),
             )
           }
+
+          OutlinedButton(
+            onClick = { showSetupSection = !showSetupSection },
+            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("order_toggle_setup_btn"),
+          ) {
+            Icon(Icons.Outlined.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(
+              if (showSetupSection) {
+                if (uk) "Сховати карту наладки й УП" else "Скрыть карту наладки и УП"
+              } else {
+                if (uk) "Карта наладки, УП і креслення (опц.)" else "Карта наладки, УП и чертёж (опц.)"
+              }
+            )
+          }
+
+          if (showSetupSection) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+              OutlinedTextField(
+                value = programNumber,
+                onValueChange = { programNumber = it },
+                label = { Text(if (uk) "Номер УП" else "Номер УП") },
+                placeholder = { Text("O0420") },
+                singleLine = true,
+                modifier = Modifier.weight(1.3f).testTag("order_program_input"),
+              )
+              OutlinedTextField(
+                value = setupTargetStr,
+                onValueChange = { setupTargetStr = it.filter { c -> c.isDigit() }.take(3) },
+                label = { Text("SMED, ${if (uk) "хв" else "мин"}") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                singleLine = true,
+                modifier = Modifier.weight(0.9f),
+              )
+            }
+            OutlinedTextField(
+              value = setupNotes,
+              onValueChange = { setupNotes = it },
+              label = { Text(if (uk) "Нотатки наладки (оснастка, G54)" else "Заметки наладки (оснастка, G54)") },
+              maxLines = 3,
+              modifier = Modifier.fillMaxWidth(),
+            )
+            PhotoAttachmentControl(
+              photoPath = drawingPhotoPath,
+              onPhotoPathChange = { drawingPhotoPath = it },
+              testTagPrefix = "order_drawing",
+            )
+          }
+
           Button(
             onClick = {
               onAddOrder(
@@ -222,9 +339,16 @@ fun OrderQueueDialog(
                   minutes = cycleMinStr.toIntOrNull() ?: 0,
                   seconds = cycleSecStr.toIntOrNull() ?: 0,
                 ),
+                programNumber,
+                setupNotes,
+                drawingPhotoPath,
+                (setupTargetStr.toIntOrNull() ?: machine.setupTargetMin).coerceIn(5, 480),
               )
               partCode = ""
               material = ""
+              programNumber = ""
+              setupNotes = ""
+              drawingPhotoPath = ""
             },
             enabled = partCode.isNotBlank(),
             modifier = Modifier.fillMaxWidth().height(48.dp).testTag("add_order_queue_btn"),
@@ -244,8 +368,9 @@ fun OrderQueueDialog(
 private fun OrderItemCard(
   order: ProductionOrderEntity,
   statusLabel: String,
-  accent: androidx.compose.ui.graphics.Color,
-  bg: androidx.compose.ui.graphics.Color,
+  etaText: String?,
+  accent: Color,
+  bg: Color,
   controllable: Boolean,
   onActivate: () -> Unit,
   onDelete: () -> Unit,
@@ -276,6 +401,24 @@ private fun OrderItemCard(
           style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        if (order.programNumber.isNotBlank() || order.drawingPhotoPath.isNotBlank()) {
+          Text(
+            text =
+              listOfNotNull(
+                order.programNumber.takeIf { it.isNotBlank() }?.let { "УП: $it" },
+                if (order.drawingPhotoPath.isNotBlank()) "📷" else null,
+              ).joinToString(" · "),
+            style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+            color = MaterialTheme.colorScheme.primary,
+          )
+        }
+        if (!etaText.isNullOrBlank()) {
+          Text(
+            text = etaText,
+            style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+            color = accent,
+          )
+        }
       }
       if (controllable) {
         Row {

@@ -273,3 +273,52 @@ interface QualityInspectionDao {
   @Query("DELETE FROM quality_inspections WHERE id = :id")
   suspend fun deleteById(id: String)
 }
+
+@Dao
+interface MaintenanceDao {
+  @Query("SELECT * FROM maintenance_tasks ORDER BY machineCode ASC, title ASC")
+  fun observeAll(): Flow<List<MaintenanceTaskEntity>>
+
+  @Query("SELECT * FROM maintenance_tasks ORDER BY machineCode ASC, title ASC")
+  suspend fun getAll(): List<MaintenanceTaskEntity>
+
+  @Query("SELECT * FROM maintenance_tasks WHERE machineId = :machineId ORDER BY title ASC")
+  suspend fun getForMachine(machineId: String): List<MaintenanceTaskEntity>
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsert(task: MaintenanceTaskEntity)
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertAll(tasks: List<MaintenanceTaskEntity>)
+
+  @Query("DELETE FROM maintenance_tasks WHERE id = :id")
+  suspend fun deleteById(id: String)
+}
+
+@Dao
+interface TechCardDao {
+  @Query("SELECT * FROM tech_cards ORDER BY partCode ASC, isActiveVersion DESC, updatedAt DESC")
+  fun observeAll(): Flow<List<TechCardEntity>>
+
+  @Query("SELECT * FROM tech_cards ORDER BY partCode ASC, isActiveVersion DESC, updatedAt DESC")
+  suspend fun getAll(): List<TechCardEntity>
+
+  @Query("SELECT * FROM tech_cards WHERE id = :id LIMIT 1")
+  suspend fun getById(id: String): TechCardEntity?
+
+  @Query("SELECT * FROM tech_cards WHERE machineId = :machineId ORDER BY isActiveVersion DESC, updatedAt DESC")
+  suspend fun getForMachine(machineId: String): List<TechCardEntity>
+
+  @Query("SELECT * FROM tech_cards WHERE partCode = :partCode ORDER BY isActiveVersion DESC, updatedAt DESC")
+  suspend fun getForPartCode(partCode: String): List<TechCardEntity>
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsert(card: TechCardEntity)
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertAll(cards: List<TechCardEntity>)
+
+  @Query("DELETE FROM tech_cards WHERE id = :id")
+  suspend fun deleteById(id: String)
+}
+

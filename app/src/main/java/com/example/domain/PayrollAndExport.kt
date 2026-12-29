@@ -9,6 +9,7 @@ import com.example.data.InventoryCategory
 import com.example.data.InventoryItemEntity
 import com.example.data.InventoryMovementEntity
 import com.example.data.MachineEntity
+import com.example.data.MaintenanceTaskEntity
 import com.example.data.MovementType
 import com.example.data.ProductionOrderEntity
 import com.example.data.RegistrationRequestEntity
@@ -326,6 +327,8 @@ object BackupJsonCodec {
       .put("inventoryMovements", JSONArray().apply { snapshot.inventoryMovements.forEach { put(movementToJson(it)) } })
       .put("shiftChecklists", JSONArray().apply { snapshot.shiftChecklists.forEach { put(checklistToJson(it)) } })
       .put("qualityInspections", JSONArray().apply { snapshot.qualityInspections.forEach { put(qualityToJson(it)) } })
+      .put("maintenanceTasks", JSONArray().apply { snapshot.maintenanceTasks.forEach { put(maintenanceToJson(it)) } })
+      .put("techCards", JSONArray().apply { snapshot.techCards.forEach { put(techCardToJson(it)) } })
   }
 
   fun jsonToSnapshot(root: JSONObject): WorkshopSnapshot {
@@ -344,6 +347,8 @@ object BackupJsonCodec {
     val invMovements = parseArray(root.optJSONArray("inventoryMovements")) { jsonToMovement(it) }
     val checklists = parseArray(root.optJSONArray("shiftChecklists")) { jsonToChecklist(it) }
     val quality = parseArray(root.optJSONArray("qualityInspections")) { jsonToQuality(it) }
+    val maintenance = parseArray(root.optJSONArray("maintenanceTasks")) { jsonToMaintenance(it) }
+    val techCards = parseArray(root.optJSONArray("techCards")) { jsonToTechCard(it) }
     return WorkshopSnapshot(
       machines = machines,
       downtimes = downtimes,
@@ -360,6 +365,8 @@ object BackupJsonCodec {
       inventoryMovements = invMovements,
       shiftChecklists = checklists,
       qualityInspections = quality,
+      maintenanceTasks = maintenance,
+      techCards = techCards,
     )
   }
 
@@ -399,6 +406,13 @@ object BackupJsonCodec {
       .put("barTotalCount", m.barTotalCount)
       .put("autoPauseOnLowBar", m.autoPauseOnLowBar)
       .put("barMaterialItemId", m.barMaterialItemId ?: JSONObject.NULL)
+      .put("programNumber", m.programNumber)
+      .put("setupNotes", m.setupNotes)
+      .put("drawingPhotoPath", m.drawingPhotoPath)
+      .put("setupTargetMin", m.setupTargetMin)
+      .put("setupElapsedMillis", m.setupElapsedMillis)
+      .put("setupStartedAtMillis", m.setupStartedAtMillis)
+      .put("baseMotoHours", m.baseMotoHours)
       .put("updatedAt", m.updatedAt)
       .put("updatedByDeviceId", m.updatedByDeviceId)
       .put("version", m.version)
@@ -431,6 +445,13 @@ object BackupJsonCodec {
       barTotalCount = o.optInt("barTotalCount", 0),
       autoPauseOnLowBar = o.optBoolean("autoPauseOnLowBar", true),
       barMaterialItemId = if (o.isNull("barMaterialItemId")) null else o.optString("barMaterialItemId").ifBlank { null },
+      programNumber = o.optString("programNumber", ""),
+      setupNotes = o.optString("setupNotes", ""),
+      drawingPhotoPath = o.optString("drawingPhotoPath", ""),
+      setupTargetMin = o.optInt("setupTargetMin", 30),
+      setupElapsedMillis = o.optLong("setupElapsedMillis", 0L),
+      setupStartedAtMillis = o.optLong("setupStartedAtMillis", 0L),
+      baseMotoHours = o.optDouble("baseMotoHours", 0.0),
       updatedAt = o.optLong("updatedAt", 0L),
       updatedByDeviceId = o.optString("updatedByDeviceId"),
       version = o.optLong("version", 1L),
@@ -713,6 +734,10 @@ object BackupJsonCodec {
       .put("cycleTimeSec", p.cycleTimeSec)
       .put("priority", p.priority)
       .put("status", p.status)
+      .put("programNumber", p.programNumber)
+      .put("setupNotes", p.setupNotes)
+      .put("drawingPhotoPath", p.drawingPhotoPath)
+      .put("setupTargetMin", p.setupTargetMin)
       .put("createdAt", p.createdAt)
       .put("updatedAt", p.updatedAt)
       .put("version", p.version)
@@ -730,6 +755,10 @@ object BackupJsonCodec {
       cycleTimeSec = o.optInt("cycleTimeSec", 60),
       priority = o.optInt("priority", 1),
       status = o.optString("status", "QUEUED"),
+      programNumber = o.optString("programNumber", ""),
+      setupNotes = o.optString("setupNotes", ""),
+      drawingPhotoPath = o.optString("drawingPhotoPath", ""),
+      setupTargetMin = o.optInt("setupTargetMin", 30),
       createdAt = o.optLong("createdAt", 0L),
       updatedAt = o.optLong("updatedAt", o.optLong("createdAt", 0L)),
       version = o.optLong("version", 1L),
@@ -906,6 +935,88 @@ object BackupJsonCodec {
       note = o.optString("note"),
       photoPath = o.optString("photoPath"),
       createdAt = o.optLong("createdAt", 0L),
+      synced = true,
+    )
+  }
+
+  private fun maintenanceToJson(t: MaintenanceTaskEntity) =
+    JSONObject()
+      .put("id", t.id)
+      .put("machineId", t.machineId)
+      .put("machineCode", t.machineCode)
+      .put("title", t.title)
+      .put("category", t.category)
+      .put("intervalHours", t.intervalHours)
+      .put("warningBeforeHours", t.warningBeforeHours)
+      .put("lastDoneMotoHours", t.lastDoneMotoHours)
+      .put("lastDoneAt", t.lastDoneAt)
+      .put("lastDoneByName", t.lastDoneByName)
+      .put("notes", t.notes)
+      .put("updatedAt", t.updatedAt)
+      .put("version", t.version)
+
+  private fun jsonToMaintenance(o: JSONObject): MaintenanceTaskEntity? {
+    val id = o.optString("id")
+    if (id.isBlank()) return null
+    return MaintenanceTaskEntity(
+      id = id,
+      machineId = o.optString("machineId"),
+      machineCode = o.optString("machineCode"),
+      title = o.optString("title"),
+      category = o.optString("category", "СОЖ / Фильтры"),
+      intervalHours = o.optDouble("intervalHours", 250.0),
+      warningBeforeHours = o.optDouble("warningBeforeHours", 20.0),
+      lastDoneMotoHours = o.optDouble("lastDoneMotoHours", 0.0),
+      lastDoneAt = o.optLong("lastDoneAt", 0L),
+      lastDoneByName = o.optString("lastDoneByName"),
+      notes = o.optString("notes"),
+      updatedAt = o.optLong("updatedAt", 0L),
+      version = o.optLong("version", 1L),
+      synced = true,
+    )
+  }
+
+  private fun techCardToJson(tc: com.example.data.TechCardEntity) =
+    JSONObject()
+      .put("id", tc.id)
+      .put("partCode", tc.partCode)
+      .put("partName", tc.partName)
+      .put("machineId", tc.machineId)
+      .put("machineCode", tc.machineCode)
+      .put("programNumber", tc.programNumber)
+      .put("programVersion", tc.programVersion)
+      .put("material", tc.material)
+      .put("cycleTimeSec", tc.cycleTimeSec)
+      .put("setupTargetMin", tc.setupTargetMin)
+      .put("setupNotes", tc.setupNotes)
+      .put("cuttingToolsNote", tc.cuttingToolsNote)
+      .put("drawingPhotoPath", tc.drawingPhotoPath)
+      .put("isActiveVersion", tc.isActiveVersion)
+      .put("authorName", tc.authorName)
+      .put("updatedAt", tc.updatedAt)
+      .put("version", tc.version)
+
+  private fun jsonToTechCard(o: JSONObject): com.example.data.TechCardEntity? {
+    val id = o.optString("id")
+    if (id.isBlank()) return null
+    return com.example.data.TechCardEntity(
+      id = id,
+      partCode = o.optString("partCode"),
+      partName = o.optString("partName"),
+      machineId = o.optString("machineId"),
+      machineCode = o.optString("machineCode"),
+      programNumber = o.optString("programNumber"),
+      programVersion = o.optString("programVersion", "1.0"),
+      material = o.optString("material"),
+      cycleTimeSec = o.optInt("cycleTimeSec", 60),
+      setupTargetMin = o.optInt("setupTargetMin", 30),
+      setupNotes = o.optString("setupNotes"),
+      cuttingToolsNote = o.optString("cuttingToolsNote"),
+      drawingPhotoPath = o.optString("drawingPhotoPath"),
+      isActiveVersion = o.optBoolean("isActiveVersion", true),
+      authorName = o.optString("authorName"),
+      updatedAt = o.optLong("updatedAt", 0L),
+      version = o.optLong("version", 1L),
       synced = true,
     )
   }

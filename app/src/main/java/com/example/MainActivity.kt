@@ -44,6 +44,7 @@ import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.FactCheck
 import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.PrecisionManufacturing
 import androidx.compose.material.icons.filled.ReportProblem
 import androidx.compose.material.icons.filled.Settings
@@ -53,6 +54,7 @@ import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.FactCheck
 import androidx.compose.material.icons.outlined.Inventory2
 import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.MenuBook
 import androidx.compose.material.icons.outlined.PrecisionManufacturing
 import androidx.compose.material.icons.outlined.ReportProblem
 import androidx.compose.material.icons.outlined.Settings
@@ -116,6 +118,7 @@ import com.example.ui.screens.QualityScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SosScreen
 import com.example.ui.screens.SyncQueueDialog
+import com.example.ui.screens.TechCardsScreen
 import com.example.ui.screens.TimesheetScreen
 import com.example.ui.theme.CncTheme
 import com.example.ui.theme.StatusAlarm
@@ -177,6 +180,8 @@ private fun CncAppRoot(vm: WorkshopViewModel) {
   val inventoryMovements by vm.inventoryMovements.collectAsStateWithLifecycle()
   val shiftChecklists by vm.shiftChecklists.collectAsStateWithLifecycle()
   val qualityInspections by vm.qualityInspections.collectAsStateWithLifecycle()
+  val maintenanceTasks by vm.maintenanceTasks.collectAsStateWithLifecycle()
+  val techCards by vm.techCards.collectAsStateWithLifecycle()
   val pendingSyncSummary by vm.pendingSyncSummary.collectAsStateWithLifecycle()
   val permissions by vm.permissions.collectAsStateWithLifecycle()
   val nowMillis by vm.nowMillis.collectAsStateWithLifecycle()
@@ -216,36 +221,31 @@ private fun CncAppRoot(vm: WorkshopViewModel) {
   }
 
   val isAdmin = user.roleEnum == UserRole.ADMIN
+  val userPerm = permissions[user.roleEnum] ?: DefaultPermissions.forRole(user.roleEnum)
   val visibleTabs =
-    remember(isAdmin) {
-      if (isAdmin) {
-        listOf(
-          AppTab.ADMIN_DASHBOARD,
-          AppTab.FLOOR,
-          AppTab.MACHINES,
-          AppTab.INVENTORY,
-          AppTab.QUALITY,
-          AppTab.SOS,
-          AppTab.TIMESHEET,
-          AppTab.SETTINGS,
-        )
-      } else {
-        listOf(
-          AppTab.FLOOR,
-          AppTab.MACHINES,
-          AppTab.INVENTORY,
-          AppTab.QUALITY,
-          AppTab.SOS,
-          AppTab.TIMESHEET,
-          AppTab.SETTINGS,
-        )
+    remember(isAdmin, userPerm) {
+      buildList {
+        if (isAdmin || userPerm.canViewAnalytics) add(AppTab.ADMIN_DASHBOARD)
+        if (isAdmin || userPerm.canViewFloor) add(AppTab.FLOOR)
+        if (isAdmin || userPerm.canViewMachines) add(AppTab.MACHINES)
+        if (isAdmin || userPerm.canViewInventory) add(AppTab.INVENTORY)
+        if (isAdmin || userPerm.canViewQuality) add(AppTab.QUALITY)
+        if (isAdmin || userPerm.canViewMachines || userPerm.canViewQuality) add(AppTab.TECH_CARDS)
+        if (isAdmin || userPerm.canUseSos || userPerm.canAcceptSos) add(AppTab.SOS)
+        if (isAdmin || userPerm.canViewTimesheet) add(AppTab.TIMESHEET)
+        add(AppTab.SETTINGS)
       }
     }
 
-  val userPerm = permissions[user.roleEnum] ?: DefaultPermissions.forRole(user.roleEnum)
   val openSosCount = sosAlerts.count { it.statusEnum == SosStatus.OPEN }
   val lowStockCount = remember(inventoryItems) { inventoryItems.count { it.isLowStock } }
-  var currentTab by rememberSaveable(user.id) { mutableStateOf(if (isAdmin) AppTab.ADMIN_DASHBOARD else AppTab.FLOOR) }
+  var currentTab by rememberSaveable(user.id) {
+    mutableStateOf(
+      if (isAdmin) AppTab.ADMIN_DASHBOARD
+      else if (visibleTabs.contains(AppTab.FLOOR)) AppTab.FLOOR
+      else visibleTabs.first()
+    )
+  }
   if (!visibleTabs.contains(currentTab)) {
     currentTab = visibleTabs.first()
   }
@@ -463,9 +463,14 @@ private fun CncAppRoot(vm: WorkshopViewModel) {
                     onStartMachine = vm::startOrResumeMachine,
                     onQuickPauseMachine = { m -> vm.pauseMachineWithReason(m, 11, "Адмін-панель", false) },
                     onPauseAllConfirm = vm::pauseAllRunningMachines,
+                    orders = productionOrders,
+                    maintenanceTasks = maintenanceTasks,
+                    onCompleteMaintenanceTask = vm::completeMaintenanceTask,
                     inventoryItems = inventoryItems,
                     inventoryMovements = inventoryMovements,
                     onSendToolWearTelegram = vm::sendToolWearReportToTelegram,
+                    isAdmin = isAdmin,
+                    canControlAllMachines = isAdmin || userPerm.canControlAllMachines,
                   )
                 AppTab.FLOOR ->
                   FloorScreen(
@@ -480,6 +485,15 @@ private fun CncAppRoot(vm: WorkshopViewModel) {
                     onOpenMachinesTab = { currentTab = AppTab.MACHINES },
                     onPauseAllConfirm = vm::pauseAllRunningMachines,
                     onSyncClick = { vm.syncNow(silent = false) },
+                    employees = employees,
+                    timesheets = timesheets,
+                    inventoryItems = inventoryItems,
+                    canPauseAll = isAdmin || userPerm.canControlAllMachines,
+                    canControl = vm::canControlMachine,
+                    canReportScrap = isAdmin || userPerm.canReportScrap,
+                    onStartMachine = vm::startOrResumeMachine,
+                    onPauseMachineWithReason = vm::pauseMachineWithReason,
+                    onReportDefect = vm::reportDefect,
                   )
                 AppTab.MACHINES ->
                   MachinesScreen(
@@ -489,12 +503,15 @@ private fun CncAppRoot(vm: WorkshopViewModel) {
                     orders = productionOrders,
                     inventoryItems = inventoryItems,
                     checklists = shiftChecklists,
+                    maintenanceTasks = maintenanceTasks,
                     employees = employees,
                     currentUser = user,
                     nowMillis = nowMillis,
                     canControl = vm::canControlMachine,
                     canReportScrap = userPerm.canReportScrap,
                     onStart = vm::startOrResumeMachine,
+                    onStartSetup = vm::startMachineSetup,
+                    onSaveSetupCard = vm::saveMachineSetupCard,
                     onPauseWithReason = vm::pauseMachineWithReason,
                     onAdjustQty = vm::adjustCompletedQty,
                     onReloadBar = vm::reloadBarStock,
@@ -508,6 +525,12 @@ private fun CncAppRoot(vm: WorkshopViewModel) {
                     onDeleteOrder = vm::deleteProductionOrder,
                     onSubmitChecklist = vm::submitShiftChecklist,
                     onQuickIssueInventory = vm::recordInventoryMovement,
+                    onSaveMaintenanceTask = vm::saveMaintenanceTask,
+                    onCompleteMaintenanceTask = vm::completeMaintenanceTask,
+                    onDeleteMaintenanceTask = vm::deleteMaintenanceTask,
+                    canUseSos = isAdmin || userPerm.canUseSos,
+                    onCreateSos = vm::createSosAlert,
+                    onSendMachineTelegram = vm::sendMachineReportToTelegram,
                   )
                 AppTab.INVENTORY ->
                   InventoryScreen(
@@ -516,12 +539,14 @@ private fun CncAppRoot(vm: WorkshopViewModel) {
                     employees = employees,
                     machines = machines,
                     currentUser = user,
-                    canEditStock = userPerm.canControlAllMachines || userPerm.canManageSettings,
+                    canEditStock = isAdmin || userPerm.canManageInventory,
                     onSaveItem = vm::saveInventoryItem,
                     onDeleteItem = vm::deleteInventoryItem,
                     onRecordMovement = vm::recordInventoryMovement,
                     onBuildInventoryCsv = vm::buildInventoryCsv,
                     onBuildMovementsCsv = vm::buildInventoryMovementsCsv,
+                    onImportInventoryCsv = vm::importInventoryCsv,
+                    onImportMovementsCsv = vm::importInventoryMovementsCsv,
                   )
                 AppTab.QUALITY ->
                   QualityScreen(
@@ -529,12 +554,27 @@ private fun CncAppRoot(vm: WorkshopViewModel) {
                     inspections = qualityInspections,
                     defects = defects,
                     inventoryItems = inventoryItems,
-                    canReportScrap = userPerm.canReportScrap || user.roleEnum == UserRole.ADMIN,
+                    canInspectQuality = isAdmin || userPerm.canInspectQuality,
+                    canReportScrap = isAdmin || userPerm.canReportScrap,
                     onSaveInspection = vm::saveQualityInspection,
                     onReportDefect = vm::reportDefect,
                     onSendDefectPhotoTelegram = vm::sendDefectPhotoTelegram,
                     onSendInspectionTelegram = vm::sendInspectionTelegram,
                     onBuildQualityCsv = vm::buildQualityCsv,
+                  )
+                AppTab.TECH_CARDS ->
+                  TechCardsScreen(
+                    techCards = techCards,
+                    machines = machines,
+                    orders = productionOrders,
+                    canEdit =
+                      isAdmin ||
+                        user.roleEnum == UserRole.OPERATOR ||
+                        user.roleEnum == UserRole.QC_INSPECTOR,
+                    canApplyToMachine = { m -> isAdmin || vm.canControlMachine(m) },
+                    onSaveTechCard = vm::saveTechCard,
+                    onDeleteTechCard = vm::deleteTechCard,
+                    onApplyToMachine = vm::applyTechCardToMachine,
                   )
                 AppTab.SOS ->
                   SosScreen(
@@ -567,6 +607,10 @@ private fun CncAppRoot(vm: WorkshopViewModel) {
                     onDeleteEntry = vm::deleteTimesheetEntry,
                     onFillRange = vm::fillTimesheetRange,
                     onBuildCsv = vm::buildTimesheetCsv,
+                    machines = machines,
+                    onAssignEmployeeBrigade = vm::assignEmployeeShiftBrigade,
+                    onAssignEmployeesToDate = vm::assignEmployeesToShiftForDate,
+                    onCopyPreviousDay = vm::copyPreviousTimesheetDay,
                   )
                 AppTab.SETTINGS ->
                   SettingsScreen(
@@ -731,6 +775,7 @@ private fun TabIconWithBadge(
       AppTab.MACHINES -> if (selected) Icons.Filled.PrecisionManufacturing else Icons.Outlined.PrecisionManufacturing
       AppTab.INVENTORY -> if (selected) Icons.Filled.Inventory2 else Icons.Outlined.Inventory2
       AppTab.QUALITY -> if (selected) Icons.Filled.FactCheck else Icons.Outlined.FactCheck
+      AppTab.TECH_CARDS -> if (selected) Icons.Filled.MenuBook else Icons.Outlined.MenuBook
       AppTab.SOS -> if (selected) Icons.Filled.ReportProblem else Icons.Outlined.ReportProblem
       AppTab.TIMESHEET -> if (selected) Icons.Filled.CalendarMonth else Icons.Outlined.CalendarMonth
       AppTab.SETTINGS -> if (selected) Icons.Filled.Settings else Icons.Outlined.Settings

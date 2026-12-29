@@ -27,14 +27,17 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Assessment
 import androidx.compose.material.icons.outlined.AssignmentTurnedIn
+import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.NotificationsOff
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PauseCircle
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -77,6 +80,8 @@ import com.example.data.EmployeeEntity
 import com.example.data.LocalStrings
 import com.example.data.MachineEntity
 import com.example.data.MachineStatus
+import com.example.data.MaintenanceTaskEntity
+import com.example.data.ProductionOrderEntity
 import com.example.data.ShiftHandoverEntity
 import com.example.data.SosAlertEntity
 import com.example.data.SosStatus
@@ -87,6 +92,10 @@ import com.example.data.labelFor
 import com.example.data.localizedLabel
 import com.example.data.localizedShort
 import com.example.domain.FormatUtils
+import com.example.domain.MaintenanceStatus
+import com.example.domain.PlanningAndMaintenanceEngine
+import com.example.domain.ShiftScheduleHelper
+import com.example.domain.SmedLevel
 import com.example.service.CncNotificationHelper
 import java.time.YearMonth
 import com.example.ui.components.IndustrialCard
@@ -135,9 +144,14 @@ fun AdminDashboardScreen(
   onStartMachine: (MachineEntity) -> Unit,
   onQuickPauseMachine: (MachineEntity) -> Unit,
   onPauseAllConfirm: () -> Unit,
+  orders: List<ProductionOrderEntity> = emptyList(),
+  maintenanceTasks: List<MaintenanceTaskEntity> = emptyList(),
+  onCompleteMaintenanceTask: ((MaintenanceTaskEntity, MachineEntity?, String) -> Unit)? = null,
   inventoryItems: List<com.example.data.InventoryItemEntity> = emptyList(),
   inventoryMovements: List<com.example.data.InventoryMovementEntity> = emptyList(),
   onSendToolWearTelegram: (() -> Unit)? = null,
+  isAdmin: Boolean = true,
+  canControlAllMachines: Boolean = true,
 ) {
   val s = LocalStrings.current
   val uk = s.lang == AppLanguage.UK
@@ -146,27 +160,60 @@ fun AdminDashboardScreen(
   val empMap = remember(employees) { employees.associateBy { it.id } }
   var showPauseAllDialog by remember { mutableStateOf(false) }
 
+  var selectedWorkshop by remember { mutableStateOf<String?>(null) }
+  var selectedStatus by remember { mutableStateOf<MachineStatus?>(null) }
+  var selectedShift by remember { mutableStateOf<String?>(null) }
+
+  val todayIso = remember(nowMillis / 60_000L) { ShiftScheduleHelper.dateIsoFromMillis(nowMillis) }
+  val workshops = remember(machines) {
+    machines.map { it.workshop.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
+  }
+  val shiftLabels = remember(machines, empMap, timesheets, todayIso) {
+    ShiftScheduleHelper.availableShiftLabels(machines, empMap, timesheets, todayIso)
+  }
+  val hasUnassigned = remember(machines, empMap) {
+    machines.any { it.assignedOperatorId.isNullOrBlank() || empMap[it.assignedOperatorId] == null }
+  }
+  val hasActiveFilter = selectedWorkshop != null || selectedStatus != null || selectedShift != null
+
+  val filteredMachines =
+    remember(machines, empMap, timesheets, todayIso, selectedWorkshop, selectedStatus, selectedShift) {
+      ShiftScheduleHelper.filterMachinesRealtime(
+        machines = machines,
+        empMap = empMap,
+        timesheets = timesheets,
+        dateIso = todayIso,
+        workshopFilter = selectedWorkshop,
+        statusFilter = selectedStatus,
+        shiftFilter = selectedShift,
+      )
+    }
+  val filteredIds = remember(filteredMachines) { filteredMachines.map { it.id }.toSet() }
+  val allowControl = isAdmin || canControlAllMachines
+
   val notifPermLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
       if (granted) onSetBackgroundMonitor(true)
     }
 
-  val totalTarget = machines.sumOf { it.targetQty.coerceAtLeast(0) }
-  val totalDone = machines.sumOf { it.completedQty.coerceAtLeast(0) }
-  val totalScrap = machines.sumOf { it.scrapQty.coerceAtLeast(0) }
+  val totalTarget = filteredMachines.sumOf { it.targetQty.coerceAtLeast(0) }
+  val totalDone = filteredMachines.sumOf { it.completedQty.coerceAtLeast(0) }
+  val totalScrap = filteredMachines.sumOf { it.scrapQty.coerceAtLeast(0) }
   val planFraction = if (totalTarget <= 0) 0f else (totalDone.toFloat() / totalTarget.toFloat()).coerceIn(0f, 1f)
   val scrapRatePct = if ((totalDone + totalScrap) <= 0) 0.0 else (totalScrap.toDouble() / (totalDone + totalScrap).toDouble()) * 100.0
 
-  val runningCount = machines.count { it.statusEnum == MachineStatus.RUNNING }
-  val setupCount = machines.count { it.statusEnum == MachineStatus.SETUP }
-  val pausedCount = machines.count { it.statusEnum == MachineStatus.PAUSED }
-  val idleCount = machines.count { it.statusEnum == MachineStatus.IDLE }
-  val alarmCount = machines.count { it.statusEnum == MachineStatus.ALARM }
-  val utilizationPct = if (machines.isEmpty()) 0 else ((runningCount.toFloat() / machines.size.toFloat()) * 100).toInt()
+  val runningCount = filteredMachines.count { it.statusEnum == MachineStatus.RUNNING }
+  val setupCount = filteredMachines.count { it.statusEnum == MachineStatus.SETUP }
+  val pausedCount = filteredMachines.count { it.statusEnum == MachineStatus.PAUSED }
+  val idleCount = filteredMachines.count { it.statusEnum == MachineStatus.IDLE }
+  val alarmCount = filteredMachines.count { it.statusEnum == MachineStatus.ALARM }
+  val utilizationPct = if (filteredMachines.isEmpty()) 0 else ((runningCount.toFloat() / filteredMachines.size.toFloat()) * 100).toInt()
 
   val activeSos =
-    remember(sosAlerts) {
-      sosAlerts.filter { it.statusEnum != SosStatus.RESOLVED }.sortedBy { it.createdAt }
+    remember(sosAlerts, hasActiveFilter, filteredIds) {
+      sosAlerts
+        .filter { it.statusEnum != SosStatus.RESOLVED && (!hasActiveFilter || filteredIds.contains(it.machineId)) }
+        .sortedBy { it.createdAt }
     }
 
   Column(modifier = Modifier.fillMaxSize()) {
@@ -240,6 +287,7 @@ fun AdminDashboardScreen(
           nowMillis = nowMillis,
           inventoryItems = inventoryItems,
           inventoryMovements = inventoryMovements,
+          maintenanceTasks = maintenanceTasks,
           onSendToolWearTelegram = onSendToolWearTelegram,
         )
       }
@@ -318,6 +366,112 @@ fun AdminDashboardScreen(
       }
     }
 
+    // 1b. Real-Time Workshop / Status / Operator Shift Filters
+    item {
+      IndustrialCard {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Text(
+            text =
+              if (uk) "Фільтр верстатів (${filteredMachines.size}/${machines.size})"
+              else "Фильтр станков (${filteredMachines.size}/${machines.size})",
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.Bold,
+          )
+          if (hasActiveFilter) {
+            TextButton(
+              onClick = {
+                selectedWorkshop = null
+                selectedStatus = null
+                selectedShift = null
+              },
+              modifier = Modifier.testTag("admin_reset_filters_btn"),
+            ) {
+              Text(if (uk) "Скинути" else "Сбросить")
+            }
+          }
+        }
+        if (workshops.size > 1) {
+          Spacer(Modifier.height(4.dp))
+          LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            item {
+              FilterChip(
+                selected = selectedWorkshop == null,
+                onClick = { selectedWorkshop = null },
+                label = { Text(if (uk) "Усі цехи" else "Все цеха") },
+                modifier = Modifier.testTag("admin_filter_ws_all"),
+              )
+            }
+            items(workshops) { ws ->
+              FilterChip(
+                selected = selectedWorkshop == ws,
+                onClick = { selectedWorkshop = if (selectedWorkshop == ws) null else ws },
+                label = { Text(ws) },
+                modifier = Modifier.testTag("admin_filter_ws_${ws.replace(" ", "_")}"),
+              )
+            }
+          }
+        }
+        Spacer(Modifier.height(4.dp))
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          item {
+            FilterChip(
+              selected = selectedStatus == null,
+              onClick = { selectedStatus = null },
+              label = { Text(if (uk) "Статус: усі" else "Статус: все") },
+              modifier = Modifier.testTag("admin_filter_status_all"),
+            )
+          }
+          items(MachineStatus.entries) { st ->
+            FilterChip(
+              selected = selectedStatus == st,
+              onClick = { selectedStatus = if (selectedStatus == st) null else st },
+              label = { Text(st.localizedShort(s.lang)) },
+              modifier = Modifier.testTag("admin_filter_status_${st.name.lowercase()}"),
+            )
+          }
+        }
+        if (shiftLabels.isNotEmpty() || hasUnassigned) {
+          Spacer(Modifier.height(4.dp))
+          LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            item {
+              FilterChip(
+                selected = selectedShift == null,
+                onClick = { selectedShift = null },
+                label = { Text(if (uk) "Зміна: усі" else "Смена: все") },
+                modifier = Modifier.testTag("admin_filter_shift_all"),
+              )
+            }
+            items(shiftLabels) { lbl ->
+              FilterChip(
+                selected = selectedShift == lbl,
+                onClick = { selectedShift = if (selectedShift == lbl) null else lbl },
+                label = { Text("${if (uk) "Зміна" else "Смена"} $lbl") },
+                modifier = Modifier.testTag("admin_filter_shift_$lbl"),
+              )
+            }
+            if (hasUnassigned) {
+              item {
+                FilterChip(
+                  selected = selectedShift == ShiftScheduleHelper.SHIFT_UNASSIGNED_KEY,
+                  onClick = {
+                    selectedShift =
+                      if (selectedShift == ShiftScheduleHelper.SHIFT_UNASSIGNED_KEY) null
+                      else ShiftScheduleHelper.SHIFT_UNASSIGNED_KEY
+                  },
+                  label = { Text(s.unassigned) },
+                  modifier = Modifier.testTag("admin_filter_shift_unassigned"),
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+
     // 2. Plan Completion Hero Arc + KPIs
     item {
       IndustrialCard {
@@ -368,7 +522,7 @@ fun AdminDashboardScreen(
           }
 
           Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            AdminMetricRow(s.adminDashUtilization, "$utilizationPct% ($runningCount/${machines.size})", StatusRunning)
+            AdminMetricRow(s.adminDashUtilization, "$utilizationPct% ($runningCount/${filteredMachines.size})", StatusRunning)
             AdminMetricRow(s.doneParts, "$totalDone ${s.pcs}", MaterialTheme.colorScheme.primary)
             AdminMetricRow(s.adminDashScrapRate, "${"%.1f".format(scrapRatePct)}% ($totalScrap ${s.pcs})", if (totalScrap > 0) StatusAlarm else StatusRunning)
           }
@@ -394,6 +548,235 @@ fun AdminDashboardScreen(
           LegendDot(MachineStatus.PAUSED.localizedShort(s.lang), pausedCount, StatusPaused)
           LegendDot(MachineStatus.IDLE.localizedShort(s.lang), idleCount, StatusIdle)
           LegendDot(MachineStatus.ALARM.localizedShort(s.lang), alarmCount, StatusAlarm)
+        }
+      }
+    }
+
+    // 2b. SMED Setup Control, Moto-Hour Maintenance Alerts & Order ETA Forecast
+    item {
+      val smedSummary = remember(filteredMachines, nowMillis / 10_000L) {
+        PlanningAndMaintenanceEngine.evaluateWorkshopSmed(filteredMachines, nowMillis)
+      }
+      val evaluatedMaint = remember(maintenanceTasks, filteredMachines, nowMillis / 30_000L) {
+        PlanningAndMaintenanceEngine.evaluateAllMaintenanceTasks(
+          tasks = maintenanceTasks.filter { filteredIds.contains(it.machineId) },
+          machines = filteredMachines,
+          nowMillis = nowMillis,
+        )
+      }
+      val maintSummary = remember(evaluatedMaint) {
+        PlanningAndMaintenanceEngine.summarizeWorkshopMaintenance(evaluatedMaint)
+      }
+      val etaList = remember(filteredMachines, orders, nowMillis / 15_000L) {
+        filteredMachines.mapNotNull { m ->
+          PlanningAndMaintenanceEngine.computeOrderEta(
+            machine = m,
+            ordersForMachine = orders.filter { it.machineId == m.id },
+            nowMillis = nowMillis,
+          ).takeIf { it.activeEtaMillis != null || it.queuedCount > 0 }
+        }
+      }
+      val machineLookup = remember(filteredMachines) { filteredMachines.associateBy { it.id } }
+
+      Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        // SMED & Preventive Maintenance Card
+        IndustrialCard(
+          borderColor =
+            when {
+              maintSummary.overdueCount > 0 || smedSummary.exceededCount > 0 -> StatusAlarm.copy(alpha = 0.5f)
+              maintSummary.dueSoonCount > 0 || smedSummary.activeSetupMachines.isNotEmpty() -> StatusPaused.copy(alpha = 0.45f)
+              else -> null
+            },
+          modifier = Modifier.testTag("admin_smed_maint_summary"),
+        ) {
+          SectionHeader(
+            title = if (uk) "SMED-наладка та ТО по мотогодинах" else "SMED-наладка и ТО по моточасам",
+            subtitle =
+              if (uk) "Контроль переналадок та регламентів обслуговування"
+              else "Контроль переналадок и регламентов обслуживания",
+          )
+          Spacer(Modifier.height(8.dp))
+          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            AdminBadgeStat(
+              label = if (uk) "У наладці" else "В наладке",
+              value = smedSummary.activeSetupMachines.size.toString(),
+              color = StatusSetup,
+              modifier = Modifier.weight(1f),
+            )
+            AdminBadgeStat(
+              label = if (uk) "ТО простр." else "ТО проср.",
+              value = maintSummary.overdueCount.toString(),
+              color = if (maintSummary.overdueCount > 0) StatusAlarm else StatusRunning,
+              modifier = Modifier.weight(1f),
+            )
+            AdminBadgeStat(
+              label = if (uk) "Скоро ТО" else "Скоро ТО",
+              value = maintSummary.dueSoonCount.toString(),
+              color = if (maintSummary.dueSoonCount > 0) StatusPaused else StatusRunning,
+              modifier = Modifier.weight(1f),
+            )
+          }
+
+          if (smedSummary.activeSetupMachines.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+              Icon(Icons.Outlined.Timer, contentDescription = null, tint = StatusSetup, modifier = Modifier.size(16.dp))
+              Text(
+                text = if (uk) "Активні наладки SMED" else "Активные наладки SMED",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+              )
+            }
+            Spacer(Modifier.height(6.dp))
+            smedSummary.activeSetupMachines.forEach { ev ->
+              val m = machineLookup[ev.machineId]
+              val smedCol =
+                when (ev.level) {
+                  SmedLevel.EXCEEDED -> StatusAlarm
+                  SmedLevel.WARNING -> StatusPaused
+                  SmedLevel.NORMAL -> StatusSetup
+                }
+              val minUnit = if (uk) "хв" else "мин"
+              Column(modifier = Modifier.padding(vertical = 3.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Text(
+                    text = "${ev.machineCode}" + (if (!m?.programNumber.isNullOrBlank()) " · УП ${m?.programNumber}" else ""),
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                  )
+                  Text(
+                    text = "${FormatUtils.formatDurationHms(ev.setupMillis)} / ${ev.targetMin}$minUnit",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold),
+                    color = smedCol,
+                  )
+                }
+                LinearProgressIndicator(
+                  progress = { ev.fraction.coerceIn(0f, 1f) },
+                  modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(99.dp)),
+                  color = smedCol,
+                  trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                  strokeCap = StrokeCap.Round,
+                )
+              }
+            }
+          }
+
+          if (maintSummary.urgentTasks.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+              Icon(Icons.Outlined.Build, contentDescription = null, tint = StatusPaused, modifier = Modifier.size(16.dp))
+              Text(
+                text = if (uk) "Термінове обслуговування (ТО)" else "Срочное обслуживание (ТО)",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+              )
+            }
+            Spacer(Modifier.height(6.dp))
+            val hourUnit = if (uk) "год" else "ч"
+            maintSummary.urgentTasks.take(4).forEach { ev ->
+              val col = if (ev.status == MaintenanceStatus.OVERDUE) StatusAlarm else StatusPaused
+              val m = machineLookup[ev.task.machineId]
+              Row(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = "${ev.task.machineCode} · ${ev.task.title}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                  val remLabel =
+                    if (ev.remainingHours <= 0.0) {
+                      if (uk) "Прострочено на ${"%.1f".format(-ev.remainingHours)} $hourUnit"
+                      else "Просрочено на ${"%.1f".format(-ev.remainingHours)} $hourUnit"
+                    } else {
+                      if (uk) "Залишилось ${"%.1f".format(ev.remainingHours)} $hourUnit"
+                      else "Осталось ${"%.1f".format(ev.remainingHours)} $hourUnit"
+                    }
+                  Text(
+                    text = "${ev.status.label(s.lang)} · $remLabel",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                    color = col,
+                  )
+                }
+                if (allowControl && onCompleteMaintenanceTask != null) {
+                  OutlinedButton(
+                    onClick = { onCompleteMaintenanceTask(ev.task, m, "") },
+                    modifier = Modifier.height(48.dp).testTag("admin_complete_maint_${ev.task.id}"),
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                  ) {
+                    Text(if (uk) "Виконати" else "Выполнить", style = MaterialTheme.typography.labelSmall)
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // Order ETA Forecast Card
+        if (etaList.isNotEmpty()) {
+          IndustrialCard(modifier = Modifier.testTag("admin_eta_summary")) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+              Icon(Icons.Outlined.Schedule, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+              SectionHeader(
+                title = if (uk) "Прогноз завершення замовлень (ETA)" else "Прогноз завершения заказов (ETA)",
+              )
+            }
+            Spacer(Modifier.height(8.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+              etaList.forEach { eta ->
+                val etaStr = eta.activeEtaMillis?.let { FormatUtils.formatTimeShort(it) } ?: "—"
+                val durStr = PlanningAndMaintenanceEngine.formatDurationCompactSec(eta.activeRemainingSec, s.lang)
+                val qLabel =
+                  if (eta.queuedCount > 0 && eta.totalQueueEtaMillis != null) {
+                    " · +${eta.queuedCount} (${FormatUtils.formatTimeShort(eta.totalQueueEtaMillis)})"
+                  } else ""
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                      text = "${eta.machineCode} · ${eta.partCode.ifBlank { "—" }}",
+                      style = MaterialTheme.typography.bodySmall,
+                      fontWeight = FontWeight.SemiBold,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                      text = "${if (uk) "Залишок" else "Остаток"}: ${eta.remainingParts} ${s.pcs} ($durStr)$qLabel",
+                      style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                  }
+                  Spacer(Modifier.width(8.dp))
+                  StatusPill(
+                    label =
+                      if (eta.isBlocked) "⏸ $etaStr"
+                      else "≈ $etaStr",
+                    color = if (eta.isBlocked) StatusPaused else StatusRunning,
+                    backgroundColor = (if (eta.isBlocked) StatusPaused else StatusRunning).copy(alpha = 0.14f),
+                  )
+                }
+              }
+            }
+          }
         }
       }
     }
@@ -490,13 +873,13 @@ fun AdminDashboardScreen(
     }
 
     // 4. Plan Completion Horizontal Bar Chart per Machine (Compose Canvas)
-    if (machines.isNotEmpty()) {
+    if (filteredMachines.isNotEmpty()) {
       item {
         IndustrialCard {
           SectionHeader(title = s.adminDashPlanByMachine)
           Spacer(Modifier.height(8.dp))
           Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            machines.forEach { m ->
+            filteredMachines.forEach { m ->
               val pct = (m.orderProgressFraction * 100).toInt()
               val color = machineStatusColor(m.statusEnum)
               Row(
@@ -544,25 +927,28 @@ fun AdminDashboardScreen(
     // 5. All Machines Live Status List + Pause All Action
     item {
       SectionHeader(
-        title = s.adminDashAllMachines,
+        title = "${s.adminDashAllMachines} (${filteredMachines.size})",
         trailing = {
-          OutlinedButton(
-            onClick = { showPauseAllDialog = true },
-            modifier = Modifier.height(48.dp).testTag("admin_pause_all_btn"),
-            contentPadding = PaddingValues(horizontal = 10.dp),
-          ) {
-            Icon(Icons.Outlined.PauseCircle, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(4.dp))
-            Text(s.pauseAll, maxLines = 1)
+          if (allowControl) {
+            OutlinedButton(
+              onClick = { showPauseAllDialog = true },
+              modifier = Modifier.height(48.dp).testTag("admin_pause_all_btn"),
+              contentPadding = PaddingValues(horizontal = 10.dp),
+            ) {
+              Icon(Icons.Outlined.PauseCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(Modifier.width(4.dp))
+              Text(s.pauseAll, maxLines = 1)
+            }
           }
         },
       )
     }
 
-    items(machines, key = { it.id }) { m ->
+    items(filteredMachines, key = { it.id }) { m ->
       val color = machineStatusColor(m.statusEnum)
       val bg = machineStatusBg(m.statusEnum)
       val opName = empMap[m.assignedOperatorId]?.fullName ?: s.unassigned
+      val shiftLbl = ShiftScheduleHelper.resolveMachineOperatorShiftLabel(m, empMap, timesheets, todayIso)
       IndustrialCard(borderColor = if (m.statusEnum == MachineStatus.ALARM) StatusAlarm else null) {
         Row(
           modifier = Modifier.fillMaxWidth(),
@@ -578,9 +964,19 @@ fun AdminDashboardScreen(
                 backgroundColor = bg,
                 pulsing = m.statusEnum == MachineStatus.RUNNING || m.statusEnum == MachineStatus.ALARM,
               )
+              if (!shiftLbl.isNullOrBlank()) {
+                Surface(shape = RoundedCornerShape(6.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
+                  Text(
+                    text = shiftLbl,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold),
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                  )
+                }
+              }
             }
             Spacer(Modifier.height(4.dp))
-            Text("${m.name} · $opName", style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("${m.name} · ${m.workshop} · $opName", style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(m.currentOrder.ifBlank { s.noOrder }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
           }
           Row(verticalAlignment = Alignment.CenterVertically) {
@@ -589,13 +985,15 @@ fun AdminDashboardScreen(
               color = color,
               fontSizeSp = 14,
             )
-            if (m.statusEnum == MachineStatus.RUNNING) {
-              IconButton(onClick = { onQuickPauseMachine(m) }) {
-                Icon(Icons.Outlined.Pause, contentDescription = s.pauseBtn, tint = StatusPaused)
-              }
-            } else {
-              IconButton(onClick = { onStartMachine(m) }) {
-                Icon(Icons.Outlined.PlayArrow, contentDescription = s.startBtn, tint = StatusRunning)
+            if (allowControl) {
+              if (m.statusEnum == MachineStatus.RUNNING) {
+                IconButton(onClick = { onQuickPauseMachine(m) }) {
+                  Icon(Icons.Outlined.Pause, contentDescription = s.pauseBtn, tint = StatusPaused)
+                }
+              } else {
+                IconButton(onClick = { onStartMachine(m) }) {
+                  Icon(Icons.Outlined.PlayArrow, contentDescription = s.startBtn, tint = StatusRunning)
+                }
               }
             }
           }
@@ -703,5 +1101,33 @@ private fun LegendDot(label: String, count: Int, color: Color) {
   Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
     Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(color))
     Text("$label $count", style = MaterialTheme.typography.labelSmall, fontFamily = MonoFontFamily)
+  }
+}
+
+@Composable
+private fun AdminBadgeStat(
+  label: String,
+  value: String,
+  color: Color,
+  modifier: Modifier = Modifier,
+) {
+  Surface(
+    modifier = modifier,
+    shape = RoundedCornerShape(10.dp),
+    color = color.copy(alpha = 0.12f),
+  ) {
+    Column(
+      modifier = Modifier.padding(vertical = 8.dp, horizontal = 6.dp),
+      horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+      MonoValue(text = value, color = color, fontSizeSp = 16, fontWeight = FontWeight.Bold)
+      Text(
+        text = label,
+        style = MaterialTheme.typography.labelSmall,
+        color = color,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+    }
   }
 }

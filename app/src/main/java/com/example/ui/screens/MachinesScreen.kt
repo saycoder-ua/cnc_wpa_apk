@@ -4,8 +4,17 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -13,6 +22,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,15 +39,21 @@ import androidx.compose.material.icons.outlined.AddPhotoAlternate
 import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.FactCheck
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Inventory2
 import androidx.compose.material.icons.outlined.Pause
+import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Queue
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.ReportProblem
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Send
+import androidx.compose.material.icons.outlined.Timer
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -53,6 +69,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -61,10 +78,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -84,17 +103,24 @@ import com.example.data.InventoryItemEntity
 import com.example.data.LocalStrings
 import com.example.data.MachineEntity
 import com.example.data.MachineStatus
+import com.example.data.MaintenanceTaskEntity
 import com.example.data.MovementType
 import com.example.data.ProductionOrderEntity
 import com.example.data.ShiftChecklistEntity
+import com.example.data.SosCategory
 import com.example.data.UserRole
 import com.example.data.labelFor
 import com.example.data.localizedLabel
 import com.example.domain.CheckItemResult
+import com.example.domain.EvaluatedMaintenanceTask
 import com.example.domain.FormatUtils
 import com.example.domain.InventoryCalculator
+import com.example.domain.MaintenanceStatus
+import com.example.domain.NextStopReason
+import com.example.domain.PlanningAndMaintenanceEngine
 import com.example.domain.QualityToleranceEngine
 import com.example.domain.ShiftChecklistHelper
+import com.example.domain.SmedLevel
 import com.example.util.DefectPhotoStorage
 import com.example.ui.components.BarStockGauge
 import com.example.ui.components.BarcodeScannerDialog
@@ -108,6 +134,7 @@ import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.StatusAlarm
 import com.example.ui.theme.StatusPaused
 import com.example.ui.theme.StatusRunning
+import com.example.ui.theme.StatusSetup
 import java.util.UUID
 
 private enum class MachineFilter {
@@ -135,12 +162,15 @@ fun MachinesScreen(
   orders: List<ProductionOrderEntity>,
   inventoryItems: List<InventoryItemEntity>,
   checklists: List<ShiftChecklistEntity>,
+  maintenanceTasks: List<MaintenanceTaskEntity> = emptyList(),
   employees: List<EmployeeEntity>,
   currentUser: EmployeeEntity,
   nowMillis: Long,
   canControl: (MachineEntity) -> Boolean,
   canReportScrap: Boolean,
   onStart: (MachineEntity) -> Unit,
+  onStartSetup: (MachineEntity, Boolean) -> Unit,
+  onSaveSetupCard: (MachineEntity, String, String, String, Int) -> Unit,
   onPauseWithReason: (MachineEntity, Int, String, Boolean) -> Unit,
   onAdjustQty: (MachineEntity, Int) -> Unit,
   onReloadBar: (MachineEntity, Double, String?) -> Unit,
@@ -157,7 +187,17 @@ fun MachinesScreen(
   ) -> Unit,
   onSaveMachine: (MachineEntity, Boolean) -> Unit,
   onDeleteMachine: (MachineEntity) -> Unit,
-  onAddOrder: (machineId: String, partCode: String, material: String, targetQty: Int, cycleTimeSec: Int) -> Unit,
+  onAddOrder: (
+    machineId: String,
+    partCode: String,
+    material: String,
+    targetQty: Int,
+    cycleTimeSec: Int,
+    programNumber: String,
+    setupNotes: String,
+    drawingPhotoPath: String,
+    setupTargetMin: Int,
+  ) -> Unit,
   onActivateOrder: (MachineEntity, ProductionOrderEntity) -> Unit,
   onPromoteNextOrder: (MachineEntity) -> Unit,
   onDeleteOrder: (String) -> Unit,
@@ -172,6 +212,20 @@ fun MachinesScreen(
     machineCode: String,
     note: String,
   ) -> Unit,
+  onSaveMaintenanceTask: (
+    existing: MaintenanceTaskEntity?,
+    machine: MachineEntity,
+    title: String,
+    category: String,
+    intervalHours: Double,
+    warningBeforeHours: Double,
+    notes: String,
+  ) -> Unit,
+  onCompleteMaintenanceTask: (MaintenanceTaskEntity, MachineEntity?, String) -> Unit,
+  onDeleteMaintenanceTask: (MaintenanceTaskEntity) -> Unit,
+  canUseSos: Boolean = true,
+  onCreateSos: (machineId: String, category: SosCategory, message: String) -> Unit = { _, _, _ -> },
+  onSendMachineTelegram: (MachineEntity) -> Unit = {},
 ) {
   val s = LocalStrings.current
   val uk = s.lang == AppLanguage.UK
@@ -187,13 +241,22 @@ fun MachinesScreen(
   }
   var selectedFilter by remember { mutableStateOf(MachineFilter.ALL) }
   var selectedWorkshop by remember { mutableStateOf<String?>(null) }
+  var expandedIdsCsv by rememberSaveable { mutableStateOf("") }
+  val expandedIds = remember(expandedIdsCsv) { expandedIdsCsv.split(',').filter { it.isNotBlank() }.toSet() }
+  fun toggleExpanded(machineId: String) {
+    val next = if (expandedIds.contains(machineId)) expandedIds - machineId else expandedIds + machineId
+    expandedIdsCsv = next.joinToString(",")
+  }
   var pauseTarget by remember { mutableStateOf<MachineEntity?>(null) }
+  var sosTarget by remember { mutableStateOf<MachineEntity?>(null) }
   var defectTarget by remember { mutableStateOf<MachineEntity?>(null) }
   var historyTarget by remember { mutableStateOf<MachineEntity?>(null) }
   var queueTarget by remember { mutableStateOf<MachineEntity?>(null) }
   var barReloadTarget by remember { mutableStateOf<MachineEntity?>(null) }
   var checklistTarget by remember { mutableStateOf<MachineEntity?>(null) }
   var quickIssueTarget by remember { mutableStateOf<MachineEntity?>(null) }
+  var setupTarget by remember { mutableStateOf<MachineEntity?>(null) }
+  var maintenanceTarget by remember { mutableStateOf<MachineEntity?>(null) }
   var deleteTarget by remember { mutableStateOf<MachineEntity?>(null) }
   var editTarget by remember { mutableStateOf<Pair<MachineEntity, Boolean>?>(null) }
 
@@ -287,19 +350,34 @@ fun MachinesScreen(
         items(filtered, key = { it.id }) { m ->
           val controllable = canControl(m)
           val opName = empMap[m.assignedOperatorId]?.fullName ?: s.unassigned
-          val queuedCount = orders.count { it.machineId == m.id && it.status == "QUEUED" }
+          val machineOrders = orders.filter { it.machineId == m.id }
           val latestChecklist = checklists.firstOrNull { it.machineId == m.id }
+          val evaluatedMaint =
+            PlanningAndMaintenanceEngine.evaluateAllMaintenanceTasks(
+              tasks = maintenanceTasks.filter { it.machineId == m.id },
+              machines = listOf(m),
+              nowMillis = nowMillis,
+            )
           MachineDetailCard(
             machine = m,
             operatorName = opName,
-            queuedOrdersCount = queuedCount,
+            machineOrders = machineOrders,
             latestChecklist = latestChecklist,
+            evaluatedMaint = evaluatedMaint,
             nowMillis = nowMillis,
+            expanded = expandedIds.contains(m.id),
+            onToggleExpand = { toggleExpanded(m.id) },
             controllable = controllable,
             isAdmin = isAdmin,
             canReportScrap = canReportScrap || isAdmin,
+            canUseSos = canUseSos || isAdmin,
             onStart = { onStart(m) },
+            onStartSetup = { onStartSetup(m, false) },
+            onSetupCardClick = { setupTarget = m },
+            onMaintenanceClick = { maintenanceTarget = m },
             onPauseClick = { pauseTarget = m },
+            onSosClick = { sosTarget = m },
+            onSendTelegramClick = { onSendMachineTelegram(m) },
             onDefectClick = { defectTarget = m },
             onQueueClick = { queueTarget = m },
             onHistoryClick = { historyTarget = m },
@@ -324,6 +402,18 @@ fun MachinesScreen(
       onConfirm = { code, note, isAlarm ->
         pauseTarget = null
         onPauseWithReason(target, code, note, isAlarm)
+      },
+    )
+  }
+
+  sosTarget?.let { target ->
+    BackHandler { sosTarget = null }
+    QuickSosDialog(
+      machine = target,
+      onDismiss = { sosTarget = null },
+      onConfirm = { category, msg ->
+        sosTarget = null
+        onCreateSos(target.id, category, msg)
       },
     )
   }
@@ -364,18 +454,22 @@ fun MachinesScreen(
 
   queueTarget?.let { target ->
     BackHandler { queueTarget = null }
+    val liveTarget = machines.firstOrNull { it.id == target.id } ?: target
     OrderQueueDialog(
-      machine = target,
-      orders = orders.filter { it.machineId == target.id },
-      controllable = canControl(target),
+      machine = liveTarget,
+      orders = orders.filter { it.machineId == liveTarget.id },
+      nowMillis = nowMillis,
+      controllable = canControl(liveTarget),
       onDismiss = { queueTarget = null },
-      onAddOrder = { code, mat, qty, cyc -> onAddOrder(target.id, code, mat, qty, cyc) },
+      onAddOrder = { code, mat, qty, cyc, prog, notes, photo, smedMin ->
+        onAddOrder(liveTarget.id, code, mat, qty, cyc, prog, notes, photo, smedMin)
+      },
       onActivateOrder = { order ->
-        onActivateOrder(target, order)
+        onActivateOrder(liveTarget, order)
         queueTarget = null
       },
       onPromoteNext = {
-        onPromoteNextOrder(target)
+        onPromoteNextOrder(liveTarget)
         queueTarget = null
       },
       onDeleteOrder = onDeleteOrder,
@@ -404,6 +498,45 @@ fun MachinesScreen(
       currentUser = currentUser,
       onDismiss = { quickIssueTarget = null },
       onIssue = onQuickIssueInventory,
+    )
+  }
+
+  setupTarget?.let { target ->
+    BackHandler { setupTarget = null }
+    val liveTarget = machines.firstOrNull { it.id == target.id } ?: target
+    SetupCardDialog(
+      machine = liveTarget,
+      nowMillis = nowMillis,
+      controllable = canControl(liveTarget) || isAdmin,
+      onStartSetup = { reset -> onStartSetup(liveTarget, reset) },
+      onSave = { prog, notes, photo, targetMin ->
+        onSaveSetupCard(liveTarget, prog, notes, photo, targetMin)
+      },
+      onDismiss = { setupTarget = null },
+    )
+  }
+
+  maintenanceTarget?.let { target ->
+    BackHandler { maintenanceTarget = null }
+    val liveTarget = machines.firstOrNull { it.id == target.id } ?: target
+    val evalTasks =
+      PlanningAndMaintenanceEngine.evaluateAllMaintenanceTasks(
+        tasks = maintenanceTasks.filter { it.machineId == liveTarget.id },
+        machines = listOf(liveTarget),
+        nowMillis = nowMillis,
+      )
+    MachineMaintenanceDialog(
+      machine = liveTarget,
+      tasks = evalTasks,
+      nowMillis = nowMillis,
+      controllable = canControl(liveTarget) || isAdmin,
+      isAdmin = isAdmin,
+      onCompleteTask = { task, note -> onCompleteMaintenanceTask(task, liveTarget, note) },
+      onAddTask = { title, cat, interval, warn, note ->
+        onSaveMaintenanceTask(null, liveTarget, title, cat, interval, warn, note)
+      },
+      onDeleteTask = onDeleteMaintenanceTask,
+      onDismiss = { maintenanceTarget = null },
     )
   }
 
@@ -580,14 +713,23 @@ fun MachinesScreen(
 private fun MachineDetailCard(
   machine: MachineEntity,
   operatorName: String,
-  queuedOrdersCount: Int,
+  machineOrders: List<ProductionOrderEntity>,
   latestChecklist: ShiftChecklistEntity?,
+  evaluatedMaint: List<EvaluatedMaintenanceTask>,
   nowMillis: Long,
+  expanded: Boolean,
+  onToggleExpand: () -> Unit,
   controllable: Boolean,
   isAdmin: Boolean,
   canReportScrap: Boolean,
+  canUseSos: Boolean,
   onStart: () -> Unit,
+  onStartSetup: () -> Unit,
+  onSetupCardClick: () -> Unit,
+  onMaintenanceClick: () -> Unit,
   onPauseClick: () -> Unit,
+  onSosClick: () -> Unit,
+  onSendTelegramClick: () -> Unit,
   onDefectClick: () -> Unit,
   onQueueClick: () -> Unit,
   onHistoryClick: () -> Unit,
@@ -604,11 +746,36 @@ private fun MachineDetailCard(
   val statusColor = machineStatusColor(machine.statusEnum)
   val statusBg = machineStatusBg(machine.statusEnum)
   val elapsed = machine.currentElapsedRunMillis(nowMillis)
-  val estRemainingSec =
-    ((machine.targetQty - machine.completedQty).coerceAtLeast(0) * machine.cycleTimeSec).toLong()
+  val nextStop = remember(machine) { PlanningAndMaintenanceEngine.computeNextStop(machine) }
+  val queuedOrdersCount = machineOrders.count { it.status == "QUEUED" }
+  val etaSummary = remember(machine, machineOrders, nowMillis / 15_000L) {
+    PlanningAndMaintenanceEngine.computeOrderEta(machine, machineOrders, nowMillis)
+  }
+  val smedEval = PlanningAndMaintenanceEngine.evaluateSmed(machine, nowMillis)
+  val motoHours = machine.totalMotoHours(nowMillis)
+  val overdueMaintCount = evaluatedMaint.count { it.status == MaintenanceStatus.OVERDUE }
+  val dueSoonMaintCount = evaluatedMaint.count { it.status == MaintenanceStatus.DUE_SOON }
+  val chevronAngle by animateFloatAsState(targetValue = if (expanded) 180f else 0f, label = "cardChevron")
 
-  IndustrialCard(borderColor = if (machine.statusEnum == MachineStatus.ALARM) StatusAlarm else null) {
-    // Header
+  val timerColor =
+    when {
+      machine.statusEnum == MachineStatus.ALARM || nextStop.isCritical -> StatusAlarm
+      nextStop.isUrgent || machine.statusEnum == MachineStatus.PAUSED -> StatusPaused
+      machine.statusEnum == MachineStatus.SETUP -> StatusSetup
+      machine.statusEnum == MachineStatus.RUNNING -> StatusRunning
+      else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+  val borderColor =
+    when {
+      machine.statusEnum == MachineStatus.ALARM -> StatusAlarm
+      overdueMaintCount > 0 -> StatusAlarm.copy(alpha = 0.65f)
+      nextStop.isCritical && machine.statusEnum == MachineStatus.RUNNING -> StatusAlarm.copy(alpha = 0.55f)
+      else -> null
+    }
+
+  IndustrialCard(borderColor = borderColor) {
+    // 1. Compact Header: Code + Status + Telegram quick send
     Row(
       modifier = Modifier.fillMaxWidth(),
       verticalAlignment = Alignment.CenterVertically,
@@ -620,278 +787,666 @@ private fun MachineDetailCard(
             text = machine.code,
             fontFamily = MonoFontFamily,
             fontWeight = FontWeight.Bold,
+            style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.primary,
           )
           StatusPill(
-            label = machine.statusEnum.localizedLabel(LocalStrings.current.lang),
+            label = machine.statusEnum.localizedLabel(s.lang),
             color = statusColor,
             backgroundColor = statusBg,
             pulsing = machine.statusEnum == MachineStatus.RUNNING || machine.statusEnum == MachineStatus.ALARM,
           )
         }
-        Spacer(Modifier.height(4.dp))
-        Text(text = machine.name, style = MaterialTheme.typography.titleMedium)
+        Spacer(Modifier.height(2.dp))
         Text(
-          text = "${machine.workshop} · ${machine.machineType} · $operatorName",
+          text = "${machine.name} · $operatorName",
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
         )
       }
-      Row {
-        IconButton(onClick = onQueueClick, modifier = Modifier.testTag("queue_btn_${machine.id}")) {
-          Icon(
-            Icons.Outlined.Queue,
-            contentDescription = if (uk) "Черга замовлень" else "Очередь заказов",
-            tint = if (queuedOrdersCount > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-          )
-        }
-        IconButton(onClick = onHistoryClick, modifier = Modifier.testTag("history_btn_${machine.id}")) {
-          Icon(Icons.Outlined.History, contentDescription = s.historyTooltip)
-        }
-        if (controllable) {
-          IconButton(onClick = onEditClick, modifier = Modifier.testTag("edit_machine_btn_${machine.id}")) {
-            Icon(Icons.Outlined.Edit, contentDescription = s.paramsTooltip)
-          }
-        }
-        if (isAdmin) {
-          IconButton(onClick = onDeleteClick, modifier = Modifier.testTag("delete_machine_btn_${machine.id}")) {
-            Icon(
-              Icons.Outlined.DeleteOutline,
-              contentDescription = if (uk) "Видалити верстат" else "Удалить станок",
-              tint = StatusAlarm,
-            )
-          }
-        }
-      }
-    }
-
-    Spacer(Modifier.height(10.dp))
-    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-    Spacer(Modifier.height(10.dp))
-
-    // Order & Live Timer
-    Row(
-      modifier = Modifier.fillMaxWidth(),
-      horizontalArrangement = Arrangement.SpaceBetween,
-      verticalAlignment = Alignment.CenterVertically,
-    ) {
-      Column(modifier = Modifier.weight(1f)) {
-        Text(
-          text = machine.currentOrder.ifBlank { s.seriesNotSet },
-          style = MaterialTheme.typography.titleSmall,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-          text =
-            "${s.cycleLabel}: ${FormatUtils.formatCycleTime(machine.cycleTimeSec, s.lang)} · ${s.leftApprox} ≈ ${FormatUtils.formatDurationHms(estRemainingSec * 1000L)}" +
-              (if (queuedOrdersCount > 0) " · ${if (uk) "черга" else "очередь"}: $queuedOrdersCount" else ""),
-          style = MaterialTheme.typography.bodySmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-      }
-      MonoValue(
-        text = FormatUtils.formatDurationHms(elapsed),
-        color = statusColor,
-        fontSizeSp = 19,
-        fontWeight = FontWeight.Bold,
-      )
-    }
-
-    if (machine.currentDowntimeReasonCode != null && machine.statusEnum != MachineStatus.RUNNING) {
-      Spacer(Modifier.height(6.dp))
-      Text(
-        text = "${s.reasonPrefix} #${machine.currentDowntimeReasonCode}: ${DowntimeCatalog.labelFor(machine.currentDowntimeReasonCode, s.lang)}",
-        style = MaterialTheme.typography.labelMedium,
-        color = statusColor,
-      )
-    }
-
-    Spacer(Modifier.height(10.dp))
-
-    // Order progress + scrap counter
-    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-      Text(
-        text = "${s.outputLabel}: ${machine.completedQty} / ${machine.targetQty} ${s.pcs}",
-        style = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily),
-      )
-      Text(
-        text = "${s.scrapKpi}: ${machine.scrapQty} ${s.pcs}",
-        style = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.SemiBold),
-        color = if (machine.scrapQty > 0) StatusAlarm else MaterialTheme.colorScheme.onSurfaceVariant,
-      )
-    }
-    Spacer(Modifier.height(5.dp))
-    LinearProgressIndicator(
-      progress = { machine.orderProgressFraction },
-      modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(99.dp)),
-      color = StatusRunning,
-      trackColor = MaterialTheme.colorScheme.surfaceVariant,
-      strokeCap = StrokeCap.Round,
-    )
-
-    // Quick part counter controls
-    if (controllable) {
-      Spacer(Modifier.height(10.dp))
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      IconButton(
+        onClick = onSendTelegramClick,
+        modifier = Modifier.testTag("tg_machine_btn_${machine.id}"),
       ) {
-        OutlinedButton(
-          onClick = { onAdjustQty(-1) },
-          modifier = Modifier.weight(0.75f).height(48.dp),
-          shape = RoundedCornerShape(10.dp),
-          contentPadding = PaddingValues(0.dp),
-        ) { Text("−1", fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold) }
-        Button(
-          onClick = { onAdjustQty(1) },
-          modifier = Modifier.weight(1f).height(48.dp).testTag("add_part_1_${machine.id}"),
-          shape = RoundedCornerShape(10.dp),
-          contentPadding = PaddingValues(0.dp),
-        ) { Text("+1 дет.", fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold) }
-        OutlinedButton(
-          onClick = { onAdjustQty(10) },
-          modifier = Modifier.weight(0.9f).height(48.dp).testTag("add_part_10_${machine.id}"),
-          shape = RoundedCornerShape(10.dp),
-          contentPadding = PaddingValues(0.dp),
-        ) { Text("+10", fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold) }
+        Icon(
+          Icons.Outlined.Send,
+          contentDescription = if (uk) "Надіслати в Telegram" else "Отправить в Telegram",
+          tint = MaterialTheme.colorScheme.primary,
+        )
       }
     }
 
-    // Bar Stock section with Auto-Pause
-    if (machine.barStockEnabled) {
-      Spacer(Modifier.height(12.dp))
-      BarStockGauge(
-        remainingMm = machine.barRemainingMm,
-        totalMm = machine.barLengthMm,
-        partsLeft = machine.barPartsRemaining,
-      )
-      if (controllable) {
-        Spacer(Modifier.height(6.dp))
+    Spacer(Modifier.height(10.dp))
+
+    // 2. Hero Countdown Timer to Nearest Stop (Bar End or Series End)
+    Surface(
+      shape = RoundedCornerShape(14.dp),
+      color = timerColor.copy(alpha = 0.10f),
+      border = BorderStroke(1.dp, timerColor.copy(alpha = 0.35f)),
+      modifier = Modifier.fillMaxWidth().testTag("next_stop_box_${machine.id}"),
+    ) {
+      Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp)) {
         Row(
           modifier = Modifier.fillMaxWidth(),
           horizontalArrangement = Arrangement.SpaceBetween,
           verticalAlignment = Alignment.CenterVertically,
         ) {
-          Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(s.autoPauseBar, style = MaterialTheme.typography.bodySmall)
-            Spacer(Modifier.width(8.dp))
-            Switch(
-              checked = machine.autoPauseOnLowBar,
-              onCheckedChange = onToggleAutoPause,
+          Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+              Icon(
+                Icons.Outlined.Timer,
+                contentDescription = null,
+                tint = timerColor,
+                modifier = Modifier.size(16.dp),
+              )
+              Text(
+                text = nextStop.reason.label(s.lang),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = timerColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+            val subText =
+              when {
+                machine.currentDowntimeReasonCode != null && machine.statusEnum != MachineStatus.RUNNING ->
+                  DowntimeCatalog.labelFor(machine.currentDowntimeReasonCode, s.lang)
+                nextStop.reason == NextStopReason.BAR_EMPTY ->
+                  "${if (uk) "Залишок" else "Остаток"}: ${nextStop.remainingParts} ${s.pcs} · ${machine.currentOrder.ifBlank { s.noOrder }}"
+                nextStop.reason == NextStopReason.SERIES_END ->
+                  "${machine.completedQty}/${machine.targetQty} ${s.pcs} · ${machine.currentOrder.ifBlank { s.noOrder }}"
+                else -> machine.currentOrder.ifBlank { s.seriesNotSet }
+              }
+            Text(
+              text = subText,
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
             )
           }
-          TextButton(
-            onClick = onReloadBar,
-            modifier = Modifier.height(48.dp).testTag("reload_bar_btn_${machine.id}"),
-          ) {
-            Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(4.dp))
-            Text("${s.barReloadPrefix}${machine.barTotalCount + 1}")
-          }
+          Spacer(Modifier.width(8.dp))
+          MonoValue(
+            text =
+              if (nextStop.reason == NextStopReason.NONE) "--:--:--"
+              else FormatUtils.formatDurationHms(nextStop.remainingSec * 1000L),
+            color = timerColor,
+            fontSizeSp = 24,
+            fontWeight = FontWeight.Bold,
+          )
+        }
+        if (nextStop.reason != NextStopReason.NONE) {
+          Spacer(Modifier.height(8.dp))
+          LinearProgressIndicator(
+            progress = { nextStop.progressFraction },
+            modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(99.dp)),
+            color = timerColor,
+            trackColor = MaterialTheme.colorScheme.surfaceVariant,
+            strokeCap = StrokeCap.Round,
+          )
         }
       }
     }
 
-    // Action Buttons: Run / Pause (11 reasons) / Defect
     Spacer(Modifier.height(10.dp))
+
+    // 3. ONLY TWO Primary Shop-Floor Buttons on Collapsed View: Простой (Downtime) & SOS
     Row(
       modifier = Modifier.fillMaxWidth(),
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
+      horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-      if (controllable) {
-        if (machine.statusEnum != MachineStatus.RUNNING) {
+      Button(
+        onClick = onPauseClick,
+        enabled = controllable,
+        colors = ButtonDefaults.buttonColors(containerColor = StatusPaused),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.weight(1f).height(52.dp).testTag("pause_btn_${machine.id}"),
+      ) {
+        Icon(Icons.Outlined.Pause, contentDescription = null, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(
+          text = if (uk) "Простій" else "Простой",
+          style = MaterialTheme.typography.labelLarge,
+          fontWeight = FontWeight.Bold,
+          maxLines = 1,
+        )
+      }
+      Button(
+        onClick = onSosClick,
+        enabled = canUseSos,
+        colors = ButtonDefaults.buttonColors(containerColor = StatusAlarm),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.weight(1f).height(52.dp).testTag("sos_btn_${machine.id}"),
+      ) {
+        Icon(Icons.Outlined.ReportProblem, contentDescription = null, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(
+          text = "SOS",
+          style = MaterialTheme.typography.labelLarge,
+          fontWeight = FontWeight.Bold,
+          maxLines = 1,
+        )
+      }
+    }
+
+    // 4. Expand / Collapse Bar with subtle attention hint chips
+    Spacer(Modifier.height(6.dp))
+    val alertHints =
+      buildList {
+        if (overdueMaintCount > 0) add(if (uk) "ТО!" else "ТО!")
+        if (machine.statusEnum == MachineStatus.SETUP) add("SMED")
+        if (machine.statusEnum != MachineStatus.RUNNING && controllable) add(if (uk) "Пуск" else "Пуск")
+        if (machine.barStockEnabled && machine.barPartsRemaining <= 8) add(if (uk) "Пруток" else "Пруток")
+      }
+    Row(
+      modifier =
+        Modifier.fillMaxWidth()
+          .heightIn(min = 48.dp)
+          .clip(RoundedCornerShape(10.dp))
+          .clickable(onClick = onToggleExpand)
+          .padding(horizontal = 6.dp)
+          .testTag("expand_machine_btn_${machine.id}"),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Row(
+        modifier = Modifier.weight(1f),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        Text(
+          text =
+            if (expanded) {
+              if (uk) "Згорнути" else "Свернуть"
+            } else {
+              if (uk) "Детальніше та дії" else "Подробнее и действия"
+            },
+          style = MaterialTheme.typography.labelLarge,
+          color = MaterialTheme.colorScheme.primary,
+          fontWeight = FontWeight.Medium,
+          maxLines = 1,
+        )
+        if (!expanded && alertHints.isNotEmpty()) {
+          StatusPill(
+            label = alertHints.joinToString(" · "),
+            color = if (overdueMaintCount > 0) StatusAlarm else StatusPaused,
+            backgroundColor = (if (overdueMaintCount > 0) StatusAlarm else StatusPaused).copy(alpha = 0.14f),
+          )
+        }
+      }
+      Icon(
+        imageVector = Icons.Outlined.ExpandMore,
+        contentDescription =
+          if (expanded) {
+            if (uk) "Згорнути картку" else "Свернуть карточку"
+          } else {
+            if (uk) "Розгорнути картку" else "Развернуть карточку"
+          },
+        tint = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.size(24.dp).rotate(chevronAngle),
+      )
+    }
+
+    // 5. Expandable Details & Full Controls Panel
+    AnimatedVisibility(
+      visible = expanded,
+      enter = expandVertically() + fadeIn(),
+      exit = shrinkVertically() + fadeOut(),
+    ) {
+      Column(modifier = Modifier.fillMaxWidth()) {
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        Spacer(Modifier.height(10.dp))
+
+        // Quick Start / Resume button when machine is not running
+        if (controllable && machine.statusEnum != MachineStatus.RUNNING) {
           Button(
             onClick = onStart,
             colors = ButtonDefaults.buttonColors(containerColor = StatusRunning),
-            modifier = Modifier.weight(1.2f).height(48.dp).testTag("run_btn_${machine.id}"),
+            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("run_btn_${machine.id}"),
             shape = RoundedCornerShape(12.dp),
           ) {
-            Icon(Icons.Outlined.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(4.dp))
-            Text(s.startBtn)
+            Icon(Icons.Outlined.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(s.startBtn, fontWeight = FontWeight.Bold)
+          }
+          Spacer(Modifier.height(10.dp))
+        }
+
+        // Metadata & order progress + elapsed run time
+        Text(
+          text = "${machine.workshop} · ${machine.machineType}",
+          style = MaterialTheme.typography.labelMedium,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(4.dp))
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Column(modifier = Modifier.weight(1f)) {
+            Text(
+              text = machine.currentOrder.ifBlank { s.seriesNotSet },
+              style = MaterialTheme.typography.titleSmall,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+              text =
+                "${s.cycleLabel}: ${FormatUtils.formatCycleTime(machine.cycleTimeSec, s.lang)} · ${s.outputLabel}: ${machine.completedQty}/${machine.targetQty} ${s.pcs}",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (etaSummary.activeEtaMillis != null) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.padding(top = 2.dp),
+              ) {
+                Icon(
+                  Icons.Outlined.Schedule,
+                  contentDescription = null,
+                  tint = if (etaSummary.isBlocked) StatusPaused else MaterialTheme.colorScheme.primary,
+                  modifier = Modifier.size(13.dp),
+                )
+                val etaStr = FormatUtils.formatTimeShort(etaSummary.activeEtaMillis)
+                val queueEtaStr =
+                  if (queuedOrdersCount > 0 && etaSummary.totalQueueEtaMillis != null) {
+                    " · ${if (uk) "черга до" else "очередь до"} ${FormatUtils.formatTimeShort(etaSummary.totalQueueEtaMillis)}"
+                  } else ""
+                Text(
+                  text = "${if (uk) "Готово ≈" else "Готово ≈"} $etaStr$queueEtaStr",
+                  style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                  color = if (etaSummary.isBlocked) StatusPaused else MaterialTheme.colorScheme.primary,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+            }
+          }
+          Column(horizontalAlignment = Alignment.End) {
+            Text(
+              text = if (uk) "В роботі" else "В работе",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            MonoValue(
+              text = FormatUtils.formatDurationHms(elapsed),
+              color = statusColor,
+              fontSizeSp = 15,
+              fontWeight = FontWeight.Bold,
+            )
+            Text(
+              text = "${s.scrapKpi}: ${machine.scrapQty} ${s.pcs}",
+              style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.SemiBold),
+              color = if (machine.scrapQty > 0) StatusAlarm else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
           }
         }
-        Button(
-          onClick = onPauseClick,
-          colors = ButtonDefaults.buttonColors(containerColor = StatusPaused),
-          modifier = Modifier.weight(1.2f).height(48.dp).testTag("pause_btn_${machine.id}"),
-          shape = RoundedCornerShape(12.dp),
-        ) {
-          Icon(Icons.Outlined.Pause, contentDescription = null, modifier = Modifier.size(18.dp))
-          Spacer(Modifier.width(4.dp))
-          Text(s.pauseBtn)
-        }
-      }
-      if (canReportScrap) {
-        OutlinedButton(
-          onClick = onDefectClick,
-          modifier = Modifier.weight(1f).height(48.dp).testTag("defect_btn_${machine.id}"),
-          shape = RoundedCornerShape(12.dp),
-          contentPadding = PaddingValues(horizontal = 6.dp),
-        ) {
-          Icon(Icons.Outlined.WarningAmber, contentDescription = null, tint = StatusAlarm, modifier = Modifier.size(18.dp))
-          Spacer(Modifier.width(4.dp))
-          Text(s.scrapBtn, color = StatusAlarm, maxLines = 1)
-        }
-      }
-    }
 
-    // Secondary Shop-Floor Actions: Pre-Shift Checklist + Quick Tool Issue
-    Spacer(Modifier.height(8.dp))
-    Row(
-      modifier = Modifier.fillMaxWidth(),
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-      val clColor =
-        when (latestChecklist?.overallStatus) {
-          "FAILED" -> StatusAlarm
-          "WARNING" -> StatusPaused
-          "PASSED" -> StatusRunning
-          else -> MaterialTheme.colorScheme.onSurfaceVariant
+        // Quick part counter controls
+        if (controllable) {
+          Spacer(Modifier.height(10.dp))
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            OutlinedButton(
+              onClick = { onAdjustQty(-1) },
+              modifier = Modifier.weight(0.75f).height(48.dp),
+              shape = RoundedCornerShape(10.dp),
+              contentPadding = PaddingValues(0.dp),
+            ) { Text("−1", fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold) }
+            Button(
+              onClick = { onAdjustQty(1) },
+              modifier = Modifier.weight(1f).height(48.dp).testTag("add_part_1_${machine.id}"),
+              shape = RoundedCornerShape(10.dp),
+              contentPadding = PaddingValues(0.dp),
+            ) { Text("+1 дет.", fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold) }
+            OutlinedButton(
+              onClick = { onAdjustQty(10) },
+              modifier = Modifier.weight(0.9f).height(48.dp).testTag("add_part_10_${machine.id}"),
+              shape = RoundedCornerShape(10.dp),
+              contentPadding = PaddingValues(0.dp),
+            ) { Text("+10", fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold) }
+          }
         }
-      OutlinedButton(
-        onClick = onChecklistClick,
-        modifier = Modifier.weight(1f).height(48.dp).testTag("checklist_btn_${machine.id}"),
-        shape = RoundedCornerShape(12.dp),
-        contentPadding = PaddingValues(horizontal = 8.dp),
-      ) {
-        Icon(Icons.Outlined.FactCheck, contentDescription = null, tint = clColor, modifier = Modifier.size(18.dp))
-        Spacer(Modifier.width(6.dp))
-        Text(
-          text =
-            if (latestChecklist != null) {
-              ShiftChecklistHelper.overallLabel(latestChecklist.overallStatus, s.lang)
-            } else {
-              if (uk) "Чек-лист" else "Чек-лист"
-            },
-          color = if (latestChecklist != null) clColor else MaterialTheme.colorScheme.onSurface,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
-      }
-      OutlinedButton(
-        onClick = onQuickIssueClick,
-        modifier = Modifier.weight(1f).height(48.dp).testTag("quick_issue_btn_${machine.id}"),
-        shape = RoundedCornerShape(12.dp),
-        contentPadding = PaddingValues(horizontal = 8.dp),
-      ) {
-        Icon(Icons.Outlined.Inventory2, contentDescription = null, modifier = Modifier.size(18.dp))
-        Spacer(Modifier.width(6.dp))
-        Text(
-          text = if (uk) "Видати інстр." else "Выдать инстр.",
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
+
+        // Setup Card & SMED Interactive Strip
+        Spacer(Modifier.height(10.dp))
+        val smedColor =
+          when {
+            smedEval.level == SmedLevel.EXCEEDED -> StatusAlarm
+            smedEval.level == SmedLevel.WARNING -> StatusPaused
+            smedEval.isInSetup -> StatusSetup
+            else -> MaterialTheme.colorScheme.primary
+          }
+        Surface(
+          onClick = onSetupCardClick,
+          shape = RoundedCornerShape(10.dp),
+          color =
+            if (smedEval.isInSetup) smedColor.copy(alpha = 0.10f)
+            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+          border =
+            BorderStroke(
+              1.dp,
+              if (smedEval.isInSetup || smedEval.level == SmedLevel.EXCEEDED) smedColor.copy(alpha = 0.55f)
+              else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+            ),
+          modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("setup_card_btn_${machine.id}"),
+        ) {
+          Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                Icon(Icons.Outlined.Tune, contentDescription = null, tint = smedColor, modifier = Modifier.size(16.dp))
+                Text(
+                  text =
+                    if (machine.programNumber.isNotBlank()) "УП: ${machine.programNumber}"
+                    else if (uk) "Карта наладки (вказати УП)"
+                    else "Карта наладки (указать УП)",
+                  style =
+                    MaterialTheme.typography.labelMedium.copy(
+                      fontFamily =
+                        if (machine.programNumber.isNotBlank()) MonoFontFamily
+                        else MaterialTheme.typography.labelMedium.fontFamily,
+                      fontWeight = FontWeight.SemiBold,
+                    ),
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+                if (machine.drawingPhotoPath.isNotBlank()) {
+                  Icon(
+                    Icons.Outlined.PhotoCamera,
+                    contentDescription = if (uk) "Є креслення" else "Есть чертёж",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(15.dp),
+                  )
+                }
+              }
+              val minUnit = if (uk) "хв" else "мин"
+              Text(
+                text = "${FormatUtils.formatDurationHms(smedEval.setupMillis)} / ${smedEval.targetMin}$minUnit",
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold),
+                color = smedColor,
+              )
+            }
+            if (smedEval.isInSetup || smedEval.setupMillis > 0L) {
+              LinearProgressIndicator(
+                progress = { smedEval.fraction.coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(99.dp)),
+                color = smedColor,
+                trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                strokeCap = StrokeCap.Round,
+              )
+            }
+            if (machine.setupNotes.isNotBlank()) {
+              Text(
+                text = machine.setupNotes,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+          }
+        }
+
+        // Bar Stock section with Auto-Pause
+        if (machine.barStockEnabled) {
+          Spacer(Modifier.height(10.dp))
+          BarStockGauge(
+            remainingMm = machine.barRemainingMm,
+            totalMm = machine.barLengthMm,
+            partsLeft = machine.barPartsRemaining,
+          )
+          if (controllable) {
+            Spacer(Modifier.height(6.dp))
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(s.autoPauseBar, style = MaterialTheme.typography.bodySmall)
+                Spacer(Modifier.width(8.dp))
+                Switch(
+                  checked = machine.autoPauseOnLowBar,
+                  onCheckedChange = onToggleAutoPause,
+                )
+              }
+              TextButton(
+                onClick = onReloadBar,
+                modifier = Modifier.heightIn(min = 48.dp).testTag("reload_bar_btn_${machine.id}"),
+              ) {
+                Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("${s.barReloadPrefix}${machine.barTotalCount + 1}")
+              }
+            }
+          }
+        }
+
+        // Secondary Actions: Scrap + Checklist
+        Spacer(Modifier.height(8.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          if (canReportScrap) {
+            OutlinedButton(
+              onClick = onDefectClick,
+              modifier = Modifier.weight(1f).height(48.dp).testTag("defect_btn_${machine.id}"),
+              shape = RoundedCornerShape(12.dp),
+              contentPadding = PaddingValues(horizontal = 8.dp),
+            ) {
+              Icon(Icons.Outlined.WarningAmber, contentDescription = null, tint = StatusAlarm, modifier = Modifier.size(18.dp))
+              Spacer(Modifier.width(6.dp))
+              Text(s.scrapBtn, color = StatusAlarm, maxLines = 1)
+            }
+          }
+          val clColor =
+            when (latestChecklist?.overallStatus) {
+              "FAILED" -> StatusAlarm
+              "WARNING" -> StatusPaused
+              "PASSED" -> StatusRunning
+              else -> MaterialTheme.colorScheme.onSurfaceVariant
+            }
+          OutlinedButton(
+            onClick = onChecklistClick,
+            modifier = Modifier.weight(1f).height(48.dp).testTag("checklist_btn_${machine.id}"),
+            shape = RoundedCornerShape(12.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp),
+          ) {
+            Icon(Icons.Outlined.FactCheck, contentDescription = null, tint = clColor, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(
+              text =
+                if (latestChecklist != null) ShiftChecklistHelper.overallLabel(latestChecklist.overallStatus, s.lang)
+                else "Чек-лист",
+              color = if (latestChecklist != null) clColor else MaterialTheme.colorScheme.onSurface,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+        }
+
+        // Quick Tool Issue + SMED Start
+        Spacer(Modifier.height(8.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          OutlinedButton(
+            onClick = onQuickIssueClick,
+            modifier = Modifier.weight(1f).height(48.dp).testTag("quick_issue_btn_${machine.id}"),
+            shape = RoundedCornerShape(12.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp),
+          ) {
+            Icon(Icons.Outlined.Inventory2, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(if (uk) "Видати інстр." else "Выдать инстр.", maxLines = 1, overflow = TextOverflow.Ellipsis)
+          }
+          if (controllable) {
+            val inSetup = machine.statusEnum == MachineStatus.SETUP
+            OutlinedButton(
+              onClick = if (inSetup) onSetupCardClick else onStartSetup,
+              modifier = Modifier.weight(1f).height(48.dp).testTag("setup_btn_${machine.id}"),
+              shape = RoundedCornerShape(12.dp),
+              border = if (inSetup) BorderStroke(1.5.dp, StatusSetup) else ButtonDefaults.outlinedButtonBorder(enabled = true),
+              contentPadding = PaddingValues(horizontal = 8.dp),
+            ) {
+              Icon(
+                Icons.Outlined.Timer,
+                contentDescription = null,
+                tint = if (inSetup) StatusSetup else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+              )
+              Spacer(Modifier.width(6.dp))
+              Text(
+                text =
+                  if (inSetup) {
+                    if (uk) "SMED триває" else "SMED идёт"
+                  } else {
+                    if (uk) "Наладка SMED" else "Наладка SMED"
+                  },
+                color = if (inSetup) StatusSetup else MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+          }
+        }
+
+        // Maintenance + Order Queue
+        Spacer(Modifier.height(8.dp))
+        val maintColor =
+          when {
+            overdueMaintCount > 0 -> StatusAlarm
+            dueSoonMaintCount > 0 -> StatusPaused
+            else -> MaterialTheme.colorScheme.onSurfaceVariant
+          }
+        val motoUnit = if (uk) "м/г" else "м/ч"
+        val maintBadge =
+          when {
+            overdueMaintCount > 0 -> " · $overdueMaintCount!"
+            dueSoonMaintCount > 0 -> " · $dueSoonMaintCount"
+            else -> ""
+          }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          OutlinedButton(
+            onClick = onMaintenanceClick,
+            modifier = Modifier.weight(1f).height(48.dp).testTag("maintenance_btn_${machine.id}"),
+            shape = RoundedCornerShape(12.dp),
+            border =
+              if (overdueMaintCount > 0) BorderStroke(1.5.dp, StatusAlarm)
+              else if (dueSoonMaintCount > 0) BorderStroke(1.2.dp, StatusPaused)
+              else ButtonDefaults.outlinedButtonBorder(enabled = true),
+            contentPadding = PaddingValues(horizontal = 8.dp),
+          ) {
+            Icon(Icons.Outlined.Build, contentDescription = null, tint = maintColor, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(
+              text = "ТО · ${"%.0f".format(motoHours)} $motoUnit$maintBadge",
+              color = if (overdueMaintCount > 0 || dueSoonMaintCount > 0) maintColor else MaterialTheme.colorScheme.onSurface,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+          OutlinedButton(
+            onClick = onQueueClick,
+            modifier = Modifier.weight(1f).height(48.dp).testTag("queue_btn_${machine.id}"),
+            shape = RoundedCornerShape(12.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp),
+          ) {
+            Icon(Icons.Outlined.Queue, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(
+              text =
+                if (queuedOrdersCount > 0) "${if (uk) "Черга" else "Очередь"} ($queuedOrdersCount)"
+                else if (uk) "Черга" else "Очередь",
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+        }
+
+        // Send full snapshot to Telegram + History
+        Spacer(Modifier.height(8.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          OutlinedButton(
+            onClick = onSendTelegramClick,
+            modifier = Modifier.weight(1.2f).height(48.dp).testTag("tg_machine_expanded_btn_${machine.id}"),
+            shape = RoundedCornerShape(12.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp),
+          ) {
+            Icon(Icons.Outlined.Send, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(
+              text = if (uk) "У Telegram" else "В Telegram",
+              color = MaterialTheme.colorScheme.primary,
+              maxLines = 1,
+            )
+          }
+          OutlinedButton(
+            onClick = onHistoryClick,
+            modifier = Modifier.weight(1f).height(48.dp).testTag("history_btn_${machine.id}"),
+            shape = RoundedCornerShape(12.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp),
+          ) {
+            Icon(Icons.Outlined.History, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(if (uk) "Історія" else "История", maxLines = 1)
+          }
+        }
+
+        // Admin / Control Params & Delete Row
+        if (controllable || isAdmin) {
+          Spacer(Modifier.height(6.dp))
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            if (controllable) {
+              TextButton(
+                onClick = onEditClick,
+                modifier = Modifier.heightIn(min = 48.dp).testTag("edit_machine_btn_${machine.id}"),
+              ) {
+                Icon(Icons.Outlined.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(s.paramsTooltip)
+              }
+            }
+            if (isAdmin) {
+              TextButton(
+                onClick = onDeleteClick,
+                modifier = Modifier.heightIn(min = 48.dp).testTag("delete_machine_btn_${machine.id}"),
+              ) {
+                Icon(Icons.Outlined.DeleteOutline, contentDescription = null, tint = StatusAlarm, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(s.delete, color = StatusAlarm)
+              }
+            }
+          }
+        }
       }
     }
   }
 }
 
 @Composable
-private fun DowntimeReasonDialog(
+internal fun DowntimeReasonDialog(
   machine: MachineEntity,
   onDismiss: () -> Unit,
   onConfirm: (code: Int, note: String, isAlarm: Boolean) -> Unit,
@@ -961,7 +1516,7 @@ private fun DowntimeReasonDialog(
 }
 
 @Composable
-private fun ReportDefectDialog(
+internal fun ReportDefectDialog(
   machine: MachineEntity,
   toolSuggestions: List<String>,
   onDismiss: () -> Unit,
@@ -1139,6 +1694,8 @@ private fun EditMachineDialog(
   var partLen by remember { mutableStateOf(initial.partLengthMm.toString()) }
   var cutoff by remember { mutableStateOf(initial.cutoffMm.toString()) }
   var opId by remember { mutableStateOf(initial.assignedOperatorId) }
+  var baseMotoStr by remember { mutableStateOf(initial.baseMotoHours.toInt().toString()) }
+  var smedTargetStr by remember { mutableStateOf(initial.setupTargetMin.toString()) }
 
   AlertDialog(
     onDismissRequest = onDismiss,
@@ -1197,6 +1754,24 @@ private fun EditMachineDialog(
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
             singleLine = true,
             modifier = Modifier.weight(1f).testTag("edit_machine_cycle_sec"),
+          )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          OutlinedTextField(
+            value = baseMotoStr,
+            onValueChange = { baseMotoStr = it.filter { c -> c.isDigit() || c == '.' } },
+            label = { Text(if (uk) "Мотогодини, м/г" else "Моточасы, м/ч") },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            singleLine = true,
+            modifier = Modifier.weight(1f).testTag("edit_machine_moto_hours"),
+          )
+          OutlinedTextField(
+            value = smedTargetStr,
+            onValueChange = { smedTargetStr = it.filter { c -> c.isDigit() }.take(3) },
+            label = { Text(if (uk) "SMED норма, хв" else "SMED норма, мин") },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            singleLine = true,
+            modifier = Modifier.weight(1f).testTag("edit_machine_smed_target"),
           )
         }
         Text(if (uk) "Оператор:" else "Оператор:", style = MaterialTheme.typography.labelMedium)
@@ -1311,6 +1886,8 @@ private fun EditMachineDialog(
               barMaterialItemId = if (barEnabled) barMaterialItemId else null,
               partLengthMm = partLen.toDoubleOrNull() ?: 40.0,
               cutoffMm = cutoff.toDoubleOrNull() ?: 3.0,
+              baseMotoHours = (baseMotoStr.toDoubleOrNull() ?: initial.baseMotoHours).coerceAtLeast(0.0),
+              setupTargetMin = (smedTargetStr.toIntOrNull() ?: initial.setupTargetMin).coerceIn(5, 480),
             )
           )
         },

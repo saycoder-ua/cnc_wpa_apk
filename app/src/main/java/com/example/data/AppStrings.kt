@@ -20,6 +20,7 @@ data class AppStrings(
   val tabMachines: String,
   val tabInventory: String,
   val tabQuality: String,
+  val tabTechCards: String,
   val tabSos: String,
   val tabTimesheet: String,
   val tabAdmin: String,
@@ -195,6 +196,8 @@ data class AppStrings(
   val tgNotifySosLabel: String,
   val tgNotifyPauseLabel: String,
   val tgNotifyLowBarLabel: String,
+  val tgNotifyToolMaintLabel: String,
+  val pushNotifyToolMaintLabel: String,
   val tgTestBtn: String,
   val tgSummaryBtn: String,
   val reportsSectionTitle: String,
@@ -220,6 +223,7 @@ val StringsUk =
     tabMachines = "Верстати",
     tabInventory = "Склад",
     tabQuality = "ОТК",
+    tabTechCards = "Техкарти",
     tabSos = "SOS",
     tabTimesheet = "Табель",
     tabAdmin = "Адмін",
@@ -388,6 +392,8 @@ val StringsUk =
     tgNotifySosLabel = "SOS і «Прийняв»",
     tgNotifyPauseLabel = "Паузи та аварії верстатів",
     tgNotifyLowBarLabel = "Автопауза по прутку",
+    tgNotifyToolMaintLabel = "Знос інструменту (<10%) та ТО",
+    pushNotifyToolMaintLabel = "Push про знос (<10%) та ТО",
     tgTestBtn = "Тест зв'язку",
     tgSummaryBtn = "Зведення",
     reportsSectionTitle = "Звіти, копії та Google-таблиця",
@@ -413,6 +419,7 @@ val StringsRu =
     tabMachines = "Станки",
     tabInventory = "Склад",
     tabQuality = "ОТК",
+    tabTechCards = "Техкарты",
     tabSos = "SOS",
     tabTimesheet = "Табель",
     tabAdmin = "Админ",
@@ -581,6 +588,8 @@ val StringsRu =
     tgNotifySosLabel = "SOS и «Принял»",
     tgNotifyPauseLabel = "Паузы и аварии станков",
     tgNotifyLowBarLabel = "Автопауза по прутку",
+    tgNotifyToolMaintLabel = "Износ инструмента (<10%) и ТО",
+    pushNotifyToolMaintLabel = "Push об износе (<10%) и ТО",
     tgTestBtn = "Тест связи",
     tgSummaryBtn = "Сводка",
     reportsSectionTitle = "Отчёты, копии и Google-таблица",
@@ -613,6 +622,7 @@ fun AppTab.localizedLabel(s: AppStrings): String =
     AppTab.MACHINES -> s.tabMachines
     AppTab.INVENTORY -> s.tabInventory
     AppTab.QUALITY -> s.tabQuality
+    AppTab.TECH_CARDS -> s.tabTechCards
     AppTab.SOS -> s.tabSos
     AppTab.TIMESHEET -> s.tabTimesheet
     AppTab.ADMIN_DASHBOARD -> s.tabAdmin
@@ -652,6 +662,8 @@ fun UserRole.localizedLabel(lang: AppLanguage): String =
     when (this) {
       UserRole.ADMIN -> "Адміністратор"
       UserRole.OPERATOR -> "Оператор"
+      UserRole.QC_INSPECTOR -> "ОТК"
+      UserRole.STOREKEEPER -> "Комірник"
       UserRole.ACCOUNTANT -> "Бухгалтер"
       UserRole.VIEWER -> "Спостерігач"
     }

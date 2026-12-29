@@ -30,6 +30,13 @@ data class MachineEntity(
   val barTotalCount: Int = 1,
   val autoPauseOnLowBar: Boolean = true,
   val barMaterialItemId: String? = null,
+  val programNumber: String = "",
+  val setupNotes: String = "",
+  val drawingPhotoPath: String = "",
+  val setupTargetMin: Int = 30,
+  val setupElapsedMillis: Long = 0L,
+  val setupStartedAtMillis: Long = 0L,
+  val baseMotoHours: Double = 0.0,
   val updatedAt: Long = System.currentTimeMillis(),
   val updatedByDeviceId: String = "",
   val version: Long = 1L,
@@ -57,6 +64,18 @@ data class MachineEntity(
     } else {
       elapsedRunMillis
     }
+  }
+
+  fun currentSetupMillis(nowMillis: Long): Long {
+    return if (statusEnum == MachineStatus.SETUP && setupStartedAtMillis > 0L && nowMillis > setupStartedAtMillis) {
+      setupElapsedMillis + (nowMillis - setupStartedAtMillis)
+    } else {
+      setupElapsedMillis
+    }
+  }
+
+  fun totalMotoHours(nowMillis: Long): Double {
+    return (baseMotoHours + (currentElapsedRunMillis(nowMillis) / 3_600_000.0)).coerceAtLeast(0.0)
   }
 }
 
@@ -214,6 +233,10 @@ data class ProductionOrderEntity(
   val cycleTimeSec: Int = 60,
   val priority: Int = 1,
   val status: String = "QUEUED", // ACTIVE, QUEUED, DONE
+  val programNumber: String = "",
+  val setupNotes: String = "",
+  val drawingPhotoPath: String = "",
+  val setupTargetMin: Int = 30,
   val createdAt: Long = System.currentTimeMillis(),
   val updatedAt: Long = System.currentTimeMillis(),
   val version: Long = 1L,
@@ -321,3 +344,44 @@ data class QualityInspectionEntity(
   val createdAt: Long = System.currentTimeMillis(),
   val synced: Boolean = false,
 )
+
+@Entity(tableName = "maintenance_tasks")
+data class MaintenanceTaskEntity(
+  @PrimaryKey val id: String,
+  val machineId: String,
+  val machineCode: String,
+  val title: String,
+  val category: String = "СОЖ / Фильтры",
+  val intervalHours: Double = 250.0,
+  val warningBeforeHours: Double = 20.0,
+  val lastDoneMotoHours: Double = 0.0,
+  val lastDoneAt: Long = 0L,
+  val lastDoneByName: String = "",
+  val notes: String = "",
+  val updatedAt: Long = System.currentTimeMillis(),
+  val version: Long = 1L,
+  val synced: Boolean = false,
+)
+
+@Entity(tableName = "tech_cards")
+data class TechCardEntity(
+  @PrimaryKey val id: String,
+  val partCode: String,
+  val partName: String = "",
+  val machineId: String = "",
+  val machineCode: String = "",
+  val programNumber: String,
+  val programVersion: String = "1.0",
+  val material: String = "",
+  val cycleTimeSec: Int = 60,
+  val setupTargetMin: Int = 30,
+  val setupNotes: String = "",
+  val cuttingToolsNote: String = "",
+  val drawingPhotoPath: String = "",
+  val isActiveVersion: Boolean = true,
+  val authorName: String = "",
+  val updatedAt: Long = System.currentTimeMillis(),
+  val version: Long = 1L,
+  val synced: Boolean = false,
+)
+

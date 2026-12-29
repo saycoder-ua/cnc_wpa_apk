@@ -22,9 +22,12 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PauseCircle
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.ReportProblem
 import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -57,16 +60,23 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.DowntimeCatalog
+import com.example.data.EmployeeEntity
+import com.example.data.InventoryCategory
+import com.example.data.InventoryItemEntity
 import com.example.data.LocalStrings
 import com.example.data.MachineEntity
 import com.example.data.MachineStatus
 import com.example.data.SosAlertEntity
 import com.example.data.SosStatus
+import com.example.data.TimesheetEntryEntity
 import com.example.data.UserRole
 import com.example.data.labelFor
 import com.example.data.localizedLabel
 import com.example.data.localizedShort
 import com.example.domain.FormatUtils
+import com.example.domain.NextStopReason
+import com.example.domain.PlanningAndMaintenanceEngine
+import com.example.domain.ShiftScheduleHelper
 import com.example.ui.components.IndustrialCard
 import com.example.ui.components.MonoValue
 import com.example.ui.components.SectionHeader
@@ -92,17 +102,57 @@ fun FloorScreen(
   onOpenMachinesTab: () -> Unit,
   onPauseAllConfirm: () -> Unit,
   onSyncClick: () -> Unit,
+  employees: List<EmployeeEntity> = emptyList(),
+  timesheets: List<TimesheetEntryEntity> = emptyList(),
+  inventoryItems: List<InventoryItemEntity> = emptyList(),
+  canPauseAll: Boolean = userRole == UserRole.ADMIN,
+  canControl: (MachineEntity) -> Boolean = { false },
+  canReportScrap: Boolean = false,
+  onStartMachine: (MachineEntity) -> Unit = {},
+  onPauseMachineWithReason: (MachineEntity, Int, String, Boolean) -> Unit = { _, _, _, _ -> },
+  onReportDefect: (
+    machine: MachineEntity,
+    qty: Int,
+    reason: String,
+    note: String,
+    operationName: String,
+    toolRef: String,
+    photoPath: String,
+    sendToTelegram: Boolean,
+  ) -> Unit = { _, _, _, _, _, _, _, _ -> },
 ) {
   val s = LocalStrings.current
   val uk = s.lang == com.example.data.AppLanguage.UK
   var showPauseAllDialog by remember { mutableStateOf(false) }
+  var pauseTarget by remember { mutableStateOf<MachineEntity?>(null) }
+  var defectTarget by remember { mutableStateOf<MachineEntity?>(null) }
   var selectedWorkshop by remember { mutableStateOf<String?>(null) }
+  var selectedStatus by remember { mutableStateOf<MachineStatus?>(null) }
+  var selectedShift by remember { mutableStateOf<String?>(null) }
 
+  val empMap = remember(employees) { employees.associateBy { it.id } }
+  val todayIso = remember(nowMillis / 60_000L) { ShiftScheduleHelper.dateIsoFromMillis(nowMillis) }
   val workshops = remember(machines) {
     machines.map { it.workshop.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
   }
-  val visibleMachines = remember(machines, selectedWorkshop) {
-    if (selectedWorkshop == null) machines else machines.filter { it.workshop == selectedWorkshop }
+  val shiftLabels = remember(machines, empMap, timesheets, todayIso) {
+    ShiftScheduleHelper.availableShiftLabels(machines, empMap, timesheets, todayIso)
+  }
+  val hasUnassigned = remember(machines, empMap) {
+    machines.any { it.assignedOperatorId.isNullOrBlank() || empMap[it.assignedOperatorId] == null }
+  }
+  val hasActiveFilter = selectedWorkshop != null || selectedStatus != null || selectedShift != null
+
+  val visibleMachines = remember(machines, empMap, timesheets, todayIso, selectedWorkshop, selectedStatus, selectedShift) {
+    ShiftScheduleHelper.filterMachinesRealtime(
+      machines = machines,
+      empMap = empMap,
+      timesheets = timesheets,
+      dateIso = todayIso,
+      workshopFilter = selectedWorkshop,
+      statusFilter = selectedStatus,
+      shiftFilter = selectedShift,
+    )
   }
   val visibleMachineIds = remember(visibleMachines) { visibleMachines.map { it.id }.toSet() }
 
@@ -110,7 +160,7 @@ fun FloorScreen(
   val stoppedCount = visibleMachines.count { it.statusEnum == MachineStatus.PAUSED || it.statusEnum == MachineStatus.ALARM }
   val totalScrap = visibleMachines.sumOf { it.scrapQty }
   val totalDone = visibleMachines.sumOf { it.completedQty }
-  val openSos = sosAlerts.filter { it.statusEnum == SosStatus.OPEN && (selectedWorkshop == null || visibleMachineIds.contains(it.machineId)) }
+  val openSos = sosAlerts.filter { it.statusEnum == SosStatus.OPEN && (!hasActiveFilter || visibleMachineIds.contains(it.machineId)) }
   val utilization = if (visibleMachines.isEmpty()) 0f else runningCount.toFloat() / visibleMachines.size.toFloat()
 
   LazyColumn(
@@ -118,25 +168,93 @@ fun FloorScreen(
     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
     verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
-    // Workshop filter strip
-    if (workshops.size > 1) {
-      item {
+    // Real-time Workshop / Status / Shift Filter Strip
+    item {
+      Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (workshops.size > 1) {
+          LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            item {
+              FilterChip(
+                selected = selectedWorkshop == null,
+                onClick = { selectedWorkshop = null },
+                label = { Text(if (uk) "Усі цехи" else "Все цеха") },
+                modifier = Modifier.testTag("floor_workshop_all"),
+              )
+            }
+            items(workshops) { ws ->
+              FilterChip(
+                selected = selectedWorkshop == ws,
+                onClick = { selectedWorkshop = ws },
+                label = { Text(ws) },
+                modifier = Modifier.testTag("floor_workshop_${ws.replace(" ", "_")}"),
+              )
+            }
+          }
+        }
         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
           item {
             FilterChip(
-              selected = selectedWorkshop == null,
-              onClick = { selectedWorkshop = null },
-              label = { Text(if (uk) "Усі цехи" else "Все цеха") },
-              modifier = Modifier.testTag("floor_workshop_all"),
+              selected = selectedStatus == null,
+              onClick = { selectedStatus = null },
+              label = { Text(if (uk) "Статус: усі" else "Статус: все") },
+              modifier = Modifier.testTag("floor_status_all"),
             )
           }
-          items(workshops) { ws ->
+          items(MachineStatus.entries) { st ->
             FilterChip(
-              selected = selectedWorkshop == ws,
-              onClick = { selectedWorkshop = ws },
-              label = { Text(ws) },
-              modifier = Modifier.testTag("floor_workshop_${ws.replace(" ", "_")}"),
+              selected = selectedStatus == st,
+              onClick = { selectedStatus = if (selectedStatus == st) null else st },
+              label = { Text(st.localizedShort(s.lang)) },
+              modifier = Modifier.testTag("floor_status_${st.name.lowercase()}"),
             )
+          }
+        }
+        if (shiftLabels.isNotEmpty() || hasUnassigned) {
+          LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            item {
+              FilterChip(
+                selected = selectedShift == null,
+                onClick = { selectedShift = null },
+                label = { Text(if (uk) "Зміна: усі" else "Смена: все") },
+                modifier = Modifier.testTag("floor_shift_all"),
+              )
+            }
+            items(shiftLabels) { lbl ->
+              FilterChip(
+                selected = selectedShift == lbl,
+                onClick = { selectedShift = if (selectedShift == lbl) null else lbl },
+                label = { Text(lbl) },
+                modifier = Modifier.testTag("floor_shift_$lbl"),
+              )
+            }
+            if (hasUnassigned) {
+              item {
+                FilterChip(
+                  selected = selectedShift == ShiftScheduleHelper.SHIFT_UNASSIGNED_KEY,
+                  onClick = {
+                    selectedShift =
+                      if (selectedShift == ShiftScheduleHelper.SHIFT_UNASSIGNED_KEY) null
+                      else ShiftScheduleHelper.SHIFT_UNASSIGNED_KEY
+                  },
+                  label = { Text(s.unassigned) },
+                  modifier = Modifier.testTag("floor_shift_unassigned"),
+                )
+              }
+            }
+            if (hasActiveFilter) {
+              item {
+                TextButton(
+                  onClick = {
+                    selectedWorkshop = null
+                    selectedStatus = null
+                    selectedShift = null
+                  },
+                  modifier = Modifier.testTag("floor_reset_filters_btn"),
+                ) {
+                  Text("${if (uk) "Скинути" else "Сбросить"} (${visibleMachines.size}/${machines.size})")
+                }
+              }
+            }
           }
         }
       }
@@ -316,7 +434,7 @@ fun FloorScreen(
           Spacer(Modifier.width(6.dp))
           Text("SOS", maxLines = 1)
         }
-        if (userRole == UserRole.ADMIN) {
+        if (canPauseAll || userRole == UserRole.ADMIN) {
           OutlinedButton(
             onClick = { showPauseAllDialog = true },
             modifier = Modifier.weight(1.25f).height(48.dp).testTag("pause_all_button"),
@@ -360,9 +478,18 @@ fun FloorScreen(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
       ) {
         pair.forEach { m ->
+          val op = m.assignedOperatorId?.let { empMap[it] }
+          val shiftLbl = ShiftScheduleHelper.resolveMachineOperatorShiftLabel(m, empMap, timesheets, todayIso)
           FloorMachineTile(
             machine = m,
+            operatorShort = op?.fullName?.substringBefore(" "),
+            shiftLabel = shiftLbl,
             nowMillis = nowMillis,
+            controllable = canControl(m),
+            canReportScrap = canReportScrap || userRole == UserRole.ADMIN,
+            onStartClick = { onStartMachine(m) },
+            onPauseClick = { pauseTarget = m },
+            onScrapClick = { defectTarget = m },
             onClick = onOpenMachinesTab,
             modifier = Modifier.weight(1f),
           )
@@ -374,6 +501,40 @@ fun FloorScreen(
     }
 
     item { Spacer(Modifier.height(12.dp)) }
+  }
+
+  pauseTarget?.let { target ->
+    DowntimeReasonDialog(
+      machine = target,
+      onDismiss = { pauseTarget = null },
+      onConfirm = { code, note, isAlarm ->
+        pauseTarget = null
+        onPauseMachineWithReason(target, code, note, isAlarm)
+      },
+    )
+  }
+
+  defectTarget?.let { target ->
+    val toolSuggestions =
+      remember(inventoryItems) {
+        inventoryItems
+          .filter {
+            it.categoryEnum == InventoryCategory.INSERT ||
+              it.categoryEnum == InventoryCategory.END_MILL ||
+              it.categoryEnum == InventoryCategory.DRILL
+          }
+          .map { it.sku.ifBlank { it.name } }
+          .distinct()
+      }
+    ReportDefectDialog(
+      machine = target,
+      toolSuggestions = toolSuggestions,
+      onDismiss = { defectTarget = null },
+      onConfirm = { qty, reason, note, opName, toolRef, photoPath, sendTg ->
+        defectTarget = null
+        onReportDefect(target, qty, reason, note, opName, toolRef, photoPath, sendTg)
+      },
+    )
   }
 
   if (showPauseAllDialog) {
@@ -427,13 +588,27 @@ private fun KpiTile(label: String, value: String, accent: Color, modifier: Modif
 @Composable
 private fun FloorMachineTile(
   machine: MachineEntity,
+  operatorShort: String?,
+  shiftLabel: String?,
   nowMillis: Long,
+  controllable: Boolean,
+  canReportScrap: Boolean,
+  onStartClick: () -> Unit,
+  onPauseClick: () -> Unit,
+  onScrapClick: () -> Unit,
   onClick: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
+  val s = LocalStrings.current
   val statusColor = machineStatusColor(machine.statusEnum)
   val statusBg = machineStatusBg(machine.statusEnum)
-  val elapsed = machine.currentElapsedRunMillis(nowMillis)
+  val nextStop = remember(machine) { PlanningAndMaintenanceEngine.computeNextStop(machine) }
+  val timerColor =
+    when {
+      machine.statusEnum == MachineStatus.ALARM || nextStop.isCritical -> StatusAlarm
+      nextStop.isUrgent || machine.statusEnum == MachineStatus.PAUSED -> StatusPaused
+      else -> statusColor
+    }
 
   IndustrialCard(
     modifier = modifier.clickable(onClick = onClick).testTag("floor_tile_${machine.id}"),
@@ -452,7 +627,7 @@ private fun FloorMachineTile(
         color = MaterialTheme.colorScheme.onSurface,
       )
       StatusPill(
-        label = machine.statusEnum.localizedShort(LocalStrings.current.lang),
+        label = machine.statusEnum.localizedShort(s.lang),
         color = statusColor,
         backgroundColor = statusBg,
         pulsing = machine.statusEnum == MachineStatus.ALARM || machine.statusEnum == MachineStatus.RUNNING,
@@ -466,36 +641,54 @@ private fun FloorMachineTile(
       overflow = TextOverflow.Ellipsis,
     )
     Text(
-      text = machine.currentOrder.ifBlank { LocalStrings.current.noOrder },
+      text = machine.currentOrder.ifBlank { s.noOrder },
       style = MaterialTheme.typography.bodySmall,
       color = MaterialTheme.colorScheme.onSurfaceVariant,
       maxLines = 1,
       overflow = TextOverflow.Ellipsis,
     )
+    if (!operatorShort.isNullOrBlank()) {
+      Text(
+        text = if (!shiftLabel.isNullOrBlank()) "$operatorShort · $shiftLabel" else operatorShort,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.primary,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+    }
     Spacer(Modifier.height(8.dp))
+    Text(
+      text = nextStop.reason.label(s.lang),
+      style = MaterialTheme.typography.labelSmall,
+      color = timerColor,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+    )
     MonoValue(
-      text = FormatUtils.formatDurationHms(elapsed),
-      color = statusColor,
-      fontSizeSp = 15,
+      text =
+        if (nextStop.reason == NextStopReason.NONE) "--:--:--"
+        else FormatUtils.formatDurationHms(nextStop.remainingSec * 1000L),
+      color = timerColor,
+      fontSizeSp = 16,
     )
     Spacer(Modifier.height(6.dp))
     LinearProgressIndicator(
-      progress = { machine.orderProgressFraction },
+      progress = { if (nextStop.reason != NextStopReason.NONE) nextStop.progressFraction else machine.orderProgressFraction },
       modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(99.dp)),
-      color = statusColor,
+      color = timerColor,
       trackColor = MaterialTheme.colorScheme.surfaceVariant,
       strokeCap = StrokeCap.Round,
     )
     Spacer(Modifier.height(4.dp))
     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
       Text(
-        text = "${machine.completedQty}/${machine.targetQty} ${LocalStrings.current.pcs}",
+        text = "${machine.completedQty}/${machine.targetQty} ${s.pcs}",
         style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )
       if (machine.barStockEnabled && machine.barPartsRemaining <= 8) {
         Text(
-          text = "${LocalStrings.current.barLabel}: ${machine.barPartsRemaining}",
+          text = "${s.barLabel}: ${machine.barPartsRemaining}",
           style = MaterialTheme.typography.labelSmall,
           color = if (machine.barPartsRemaining <= 2) StatusAlarm else StatusPaused,
           fontWeight = FontWeight.SemiBold,
@@ -505,12 +698,58 @@ private fun FloorMachineTile(
     if (machine.currentDowntimeReasonCode != null && machine.statusEnum != MachineStatus.RUNNING) {
       Spacer(Modifier.height(4.dp))
       Text(
-        text = DowntimeCatalog.labelFor(machine.currentDowntimeReasonCode, LocalStrings.current.lang),
+        text = DowntimeCatalog.labelFor(machine.currentDowntimeReasonCode, s.lang),
         style = MaterialTheme.typography.labelSmall,
         color = statusColor,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
       )
+    }
+    if (controllable || canReportScrap) {
+      Spacer(Modifier.height(8.dp))
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        if (controllable) {
+          val isRunning = machine.statusEnum == MachineStatus.RUNNING
+          Button(
+            onClick = if (isRunning) onPauseClick else onStartClick,
+            colors =
+              ButtonDefaults.buttonColors(
+                containerColor = if (isRunning) StatusPaused else StatusRunning,
+              ),
+            shape = RoundedCornerShape(10.dp),
+            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+            modifier =
+              Modifier.weight(1f)
+                .height(48.dp)
+                .testTag(if (isRunning) "floor_pause_btn_${machine.id}" else "floor_start_btn_${machine.id}"),
+          ) {
+            Icon(
+              imageVector = if (isRunning) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
+              contentDescription = if (isRunning) s.pauseBtn else s.startBtn,
+              modifier = Modifier.size(18.dp),
+            )
+          }
+        }
+        if (canReportScrap) {
+          OutlinedButton(
+            onClick = onScrapClick,
+            shape = RoundedCornerShape(10.dp),
+            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+            border = BorderStroke(1.dp, StatusAlarm.copy(alpha = 0.5f)),
+            modifier = Modifier.weight(1f).height(48.dp).testTag("floor_scrap_btn_${machine.id}"),
+          ) {
+            Icon(
+              imageVector = Icons.Outlined.WarningAmber,
+              contentDescription = s.scrapBtn,
+              tint = StatusAlarm,
+              modifier = Modifier.size(18.dp),
+            )
+          }
+        }
+      }
     }
   }
 }

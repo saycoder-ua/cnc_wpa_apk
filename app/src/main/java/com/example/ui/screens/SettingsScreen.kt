@@ -82,6 +82,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.AppLanguage
 import com.example.data.AuditLogEntity
+import com.example.data.DefaultPermissions
 import com.example.data.EmployeeEntity
 import com.example.data.GoogleSheetsTemplate
 import com.example.data.LocalStrings
@@ -95,6 +96,7 @@ import com.example.data.localizedLabel
 import com.example.domain.FormatUtils
 import com.example.domain.QrBitmapGenerator
 import com.example.domain.QrPairingCodec
+import com.example.domain.ShiftBrigade
 import com.example.security.PinSecurity
 import com.example.service.CncNotificationHelper
 import com.example.sync.LocalServerStatus
@@ -134,7 +136,7 @@ fun SettingsScreen(
   onImportRegistrationJson: (String) -> Unit,
   onApproveRegistration: (RegistrationRequestEntity, String, Double, String) -> Unit,
   onRejectRegistration: (RegistrationRequestEntity) -> Unit,
-  onSaveEmployee: (EmployeeEntity?, String, UserRole, Double, String, String, String) -> Unit,
+  onSaveEmployee: (EmployeeEntity?, String, UserRole, Double, String, String, String, String) -> Unit,
   onDeleteEmployee: (EmployeeEntity) -> Unit,
   onUpdateRolePermission: (RolePermission) -> Unit,
   onBuildBackupJson: suspend () -> String,
@@ -323,6 +325,28 @@ fun SettingsScreen(
           )
         }
         Spacer(Modifier.height(8.dp))
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Text(
+            text = s.pushNotifyToolMaintLabel,
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.weight(1f),
+          )
+          Switch(
+            checked = config.pushNotifyToolMaint,
+            onCheckedChange = { enable ->
+              if (enable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !CncNotificationHelper.hasNotificationPermission(context)) {
+                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+              }
+              onSaveConfig(config.copy(pushNotifyToolMaint = enable))
+            },
+            modifier = Modifier.testTag("push_tool_maint_switch"),
+          )
+        }
+        Spacer(Modifier.height(6.dp))
         OutlinedButton(
           onClick = {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !CncNotificationHelper.hasNotificationPermission(context)) {
@@ -750,6 +774,14 @@ fun SettingsScreen(
             Switch(checked = config.tgNotifyLowBar, onCheckedChange = { onSaveConfig(config.copy(tgNotifyLowBar = it)) })
           }
           Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text(s.tgNotifyToolMaintLabel, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+            Switch(
+              checked = config.tgNotifyToolMaint,
+              onCheckedChange = { onSaveConfig(config.copy(tgNotifyToolMaint = it)) },
+              modifier = Modifier.testTag("tg_tool_maint_switch"),
+            )
+          }
+          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text(
               text = if (uk) "Команди керування з бота (Admin ID)" else "Команды управления из бота (Admin ID)",
               style = MaterialTheme.typography.bodySmall,
@@ -1145,9 +1177,9 @@ fun SettingsScreen(
       existing = emp,
       machines = machines,
       onDismiss = { editEmployeeTarget = null },
-      onSave = { name, role, rate, tgId, machineIds, pin ->
+      onSave = { name, role, rate, tgId, machineIds, pin, shiftType ->
         editEmployeeTarget = null
-        onSaveEmployee(emp, name, role, rate, tgId, machineIds, pin)
+        onSaveEmployee(emp, name, role, rate, tgId, machineIds, pin, shiftType)
       },
     )
   }
@@ -1174,8 +1206,9 @@ private fun AccessMatrixDialog(
 ) {
   val s = LocalStrings.current
   val uk = s.lang == AppLanguage.UK
+  val editableRoles = remember { UserRole.entries.filter { it != UserRole.ADMIN } }
   var role by remember { mutableStateOf(UserRole.OPERATOR) }
-  val p = permissions[role] ?: return
+  val p = permissions[role] ?: DefaultPermissions.forRole(role)
 
   AlertDialog(
     onDismissRequest = onDismiss,
@@ -1183,22 +1216,59 @@ private fun AccessMatrixDialog(
     text = {
       Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-          items(listOf(UserRole.OPERATOR, UserRole.ACCOUNTANT, UserRole.VIEWER)) { r ->
-            FilterChip(selected = role == r, onClick = { role = r }, label = { Text(r.localizedLabel(s.lang)) })
+          items(editableRoles) { r ->
+            FilterChip(
+              selected = role == r,
+              onClick = { role = r },
+              label = { Text(r.localizedLabel(s.lang)) },
+              modifier = Modifier.testTag("matrix_role_${r.name.lowercase()}"),
+            )
           }
         }
         Spacer(Modifier.height(6.dp))
+        Text(
+          text = if (uk) "Вкладки та модулі" else "Вкладки и модули",
+          style = MaterialTheme.typography.labelMedium,
+          color = MaterialTheme.colorScheme.primary,
+        )
+        PermRow(if (uk) "Вкладка «Цех»" else "Вкладка «Цех»", p.canViewFloor) { onUpdate(p.copy(canViewFloor = it)) }
+        PermRow(if (uk) "Вкладка «Верстати»" else "Вкладка «Станки»", p.canViewMachines) { onUpdate(p.copy(canViewMachines = it)) }
+        PermRow(if (uk) "Вкладка «Склад»" else "Вкладка «Склад»", p.canViewInventory) { onUpdate(p.copy(canViewInventory = it)) }
+        PermRow(if (uk) "Вкладка «ОТК»" else "Вкладка «ОТК»", p.canViewQuality) { onUpdate(p.copy(canViewQuality = it)) }
+        PermRow(if (uk) "Вкладка «Табель»" else "Вкладка «Табель»", p.canViewTimesheet) { onUpdate(p.copy(canViewTimesheet = it)) }
+        PermRow(if (uk) "Дашборд і OEE аналітика" else "Дашборд и OEE аналитика", p.canViewAnalytics) { onUpdate(p.copy(canViewAnalytics = it)) }
+
+        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+        Text(
+          text = if (uk) "Дії з верстатами, складом і ОТК" else "Действия со станками, складом и ОТК",
+          style = MaterialTheme.typography.labelMedium,
+          color = MaterialTheme.colorScheme.primary,
+        )
         PermRow(if (uk) "Керувати своїми верстатами" else "Управлять своими станками", p.canControlMachines) { onUpdate(p.copy(canControlMachines = it)) }
         PermRow(if (uk) "Керувати всіма верстатами" else "Управлять всеми станками", p.canControlAllMachines) { onUpdate(p.copy(canControlAllMachines = it)) }
+        PermRow(if (uk) "Керувати складом (прихід / CSV / редаг.)" else "Управлять складом (приход / CSV / ред.)", p.canManageInventory) { onUpdate(p.copy(canManageInventory = it)) }
+        PermRow(if (uk) "Проводити заміри ОТК" else "Проводить замеры ОТК", p.canInspectQuality) { onUpdate(p.copy(canInspectQuality = it)) }
         PermRow(if (uk) "Реєструвати брак" else "Регистрировать брак", p.canReportScrap) { onUpdate(p.copy(canReportScrap = it)) }
+
+        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+        Text(
+          text = if (uk) "SOS, Табель та звіти" else "SOS, Табель и отчёты",
+          style = MaterialTheme.typography.labelMedium,
+          color = MaterialTheme.colorScheme.primary,
+        )
         PermRow(if (uk) "Викликати SOS" else "Вызывать SOS", p.canUseSos) { onUpdate(p.copy(canUseSos = it)) }
         PermRow(if (uk) "Натискати «Прийняв» на SOS" else "Нажимать «Принял» на SOS", p.canAcceptSos) { onUpdate(p.copy(canAcceptSos = it)) }
-        PermRow(if (uk) "Бачити чужі табелі" else "Видеть чужие табели", p.canViewAllTimesheets) { onUpdate(p.copy(canViewAllTimesheets = it)) }
-        PermRow(if (uk) "Редагувати табель" else "Редактировать табель", p.canEditTimesheet) { onUpdate(p.copy(canEditTimesheet = it)) }
+        PermRow(if (uk) "Бачити чужі табелі та зміни" else "Видеть чужие табели и смены", p.canViewAllTimesheets) { onUpdate(p.copy(canViewAllTimesheets = it)) }
+        PermRow(if (uk) "Редагувати табель і розподіл змін" else "Редактировать табель и смены", p.canEditTimesheet) { onUpdate(p.copy(canEditTimesheet = it)) }
         PermRow(if (uk) "Експорт CSV і звітів" else "Экспорт CSV и отчётов", p.canExportReports) { onUpdate(p.copy(canExportReports = it)) }
       }
     },
     confirmButton = { TextButton(onClick = onDismiss) { Text(s.done) } },
+    dismissButton = {
+      TextButton(onClick = { onUpdate(DefaultPermissions.forRole(role)) }) {
+        Text(if (uk) "Скинути роль" else "Сбросить роль")
+      }
+    },
   )
 }
 
@@ -1219,7 +1289,7 @@ private fun EditEmployeeDialog(
   existing: EmployeeEntity?,
   machines: List<MachineEntity>,
   onDismiss: () -> Unit,
-  onSave: (String, UserRole, Double, String, String, String) -> Unit,
+  onSave: (String, UserRole, Double, String, String, String, String) -> Unit,
 ) {
   val s = LocalStrings.current
   val uk = s.lang == AppLanguage.UK
@@ -1229,6 +1299,7 @@ private fun EditEmployeeDialog(
   var tgId by remember { mutableStateOf(existing?.telegramId.orEmpty()) }
   var newPin by remember { mutableStateOf("") }
   var selectedMachines by remember { mutableStateOf(existing?.assignedMachineSet ?: emptySet()) }
+  var selectedBrigade by remember { mutableStateOf(ShiftBrigade.fromCode(existing?.shiftType)) }
 
   AlertDialog(
     onDismissRequest = onDismiss,
@@ -1239,6 +1310,16 @@ private fun EditEmployeeDialog(
         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
           items(UserRole.entries) { r ->
             FilterChip(selected = role == r, onClick = { role = r }, label = { Text(r.localizedLabel(s.lang)) })
+          }
+        }
+        Text(if (uk) "Бригада / графік зміни:" else "Бригада / график смены:", style = MaterialTheme.typography.labelMedium)
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          items(ShiftBrigade.entries) { b ->
+            FilterChip(
+              selected = selectedBrigade == b,
+              onClick = { selectedBrigade = b },
+              label = { Text(b.shortCode) },
+            )
           }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1268,7 +1349,7 @@ private fun EditEmployeeDialog(
     },
     confirmButton = {
       Button(
-        onClick = { onSave(name, role, rate.toDoubleOrNull() ?: 600.0, tgId, selectedMachines.joinToString(","), newPin) },
+        onClick = { onSave(name, role, rate.toDoubleOrNull() ?: 600.0, tgId, selectedMachines.joinToString(","), newPin, selectedBrigade.code) },
         enabled = name.isNotBlank() && (existing != null || (newPin.length >= 4 && newPin != "0000")),
       ) { Text(s.save) }
     },

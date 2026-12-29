@@ -101,6 +101,7 @@ fun QualityScreen(
   inspections: List<QualityInspectionEntity>,
   defects: List<DefectRecordEntity>,
   inventoryItems: List<InventoryItemEntity>,
+  canInspectQuality: Boolean,
   canReportScrap: Boolean,
   onSaveInspection: (
     machine: MachineEntity,
@@ -172,11 +173,13 @@ fun QualityScreen(
 
   Scaffold(
     floatingActionButton = {
-      if (machines.isNotEmpty()) {
+      val canCreateCurrent =
+        if (mode == QualityTabMode.INSPECTIONS) canInspectQuality else canReportScrap
+      if (machines.isNotEmpty() && canCreateCurrent) {
         FloatingActionButton(
           onClick = {
             if (mode == QualityTabMode.INSPECTIONS) showAddInspection = true
-            else if (canReportScrap) showAddDefect = true
+            else showAddDefect = true
           },
           containerColor = if (mode == QualityTabMode.INSPECTIONS) MaterialTheme.colorScheme.primary else StatusAlarm,
           contentColor = Color.White,

@@ -662,5 +662,729 @@ class CncCoreLogicTest {
     assertEquals(1, summary.qualityInspections)
     assertEquals(1, summary.total)
   }
+
+  @Test
+  fun telegramBotFormatter_parsesControlOtkAndCallbackDataAndFormatsReports() {
+    val f = com.example.domain.TelegramBotFormatter
+    assertEquals(com.example.domain.TelegramBotCommand.Control, f.parseCommand("/control"))
+    assertEquals(com.example.domain.TelegramBotCommand.Control, f.parseCommand("🎛 Управление"))
+    assertEquals(com.example.domain.TelegramBotCommand.Control, f.parseCommand("🎛 Керування"))
+    assertEquals(com.example.domain.TelegramBotCommand.Otk, f.parseCommand("/otk"))
+    assertEquals(com.example.domain.TelegramBotCommand.Otk, f.parseCommand("🔬 ОТК"))
+
+    assertEquals(com.example.domain.TelegramBotCommand.Status, f.parseCallbackData("nav:status"))
+    assertEquals(com.example.domain.TelegramBotCommand.Control, f.parseCallbackData("nav:control"))
+    assertEquals(com.example.domain.TelegramBotCommand.Otk, f.parseCallbackData("nav:otk"))
+    assertEquals(com.example.domain.TelegramBotCommand.StartMachineById("m-1"), f.parseCallbackData("ctrl:start:m-1"))
+    assertEquals(com.example.domain.TelegramBotCommand.PauseMachineById("m-2"), f.parseCallbackData("ctrl:pause:m-2"))
+    assertEquals(com.example.domain.TelegramBotCommand.MachineInfo("m-3"), f.parseCallbackData("ctrl:info:m-3"))
+    assertEquals(com.example.domain.TelegramBotCommand.PauseAllAsk, f.parseCallbackData("ctrl:pause_all_ask"))
+    assertEquals(com.example.domain.TelegramBotCommand.PauseAllConfirm, f.parseCallbackData("ctrl:pause_all_confirm"))
+    assertEquals(com.example.domain.TelegramBotCommand.AcceptSosById("abc123"), f.parseCallbackData("ctrl:accept_sos:abc123"))
+
+    val machines =
+      listOf(
+        MachineEntity(id = "m-1", code = "ЧПУ-01", name = "Haas", machineType = "Токарный", status = MachineStatus.RUNNING.name, completedQty = 40, targetQty = 100)
+      )
+    val panelNormal = f.formatControlPanel("Цех <1>", machines, emptyList(), 1_700_000_000_000L, AppLanguage.RU, confirmPauseAll = false)
+    assertTrue(panelNormal.contains("Цех &lt;1&gt;"))
+    assertTrue(panelNormal.contains("1/1"))
+    val panelConfirm = f.formatControlPanel("Цех 1", machines, emptyList(), 1_700_000_000_000L, AppLanguage.RU, confirmPauseAll = true)
+    assertTrue(panelConfirm.contains("Подтвердите остановку ВСЕХ"))
+
+    val otk =
+      f.formatOtkReport(
+        inspections = listOf(
+          com.example.data.QualityInspectionEntity(id = "q1", machineId = "m-1", machineCode = "ЧПУ-01", partCode = "P<1>", batchCode = "B1", verdict = "PASS")
+        ),
+        defects = listOf(DefectRecordEntity("d1", "m-1", "ЧПУ-01", "P<1>", 2, "Скол", operationName = "Чернова", toolRef = "CNMG")),
+        lang = AppLanguage.UK,
+      )
+    assertTrue(otk.contains("Звіт ОТК"))
+    assertTrue(otk.contains("P&lt;1&gt;"))
+    assertFalse(otk.contains("₽"))
+  }
+
+  @Test
+  fun rolePermissions_configureQcInspectorAndStorekeeperCorrectly() {
+    val qc = com.example.data.DefaultPermissions.forRole(UserRole.QC_INSPECTOR)
+    assertTrue(qc.canViewQuality)
+    assertTrue(qc.canInspectQuality)
+    assertTrue(qc.canReportScrap)
+    assertTrue(qc.canViewAnalytics)
+    assertFalse(qc.canManageInventory)
+    assertFalse(qc.canControlMachines)
+
+    val store = com.example.data.DefaultPermissions.forRole(UserRole.STOREKEEPER)
+    assertTrue(store.canViewInventory)
+    assertTrue(store.canManageInventory)
+    assertTrue(store.canAcceptSos)
+    assertFalse(store.canInspectQuality)
+    assertFalse(store.canViewQuality)
+    assertFalse(store.canManageSettings)
+
+    val op = com.example.data.DefaultPermissions.forRole(UserRole.OPERATOR)
+    assertTrue(op.canControlMachines)
+    assertFalse(op.canInspectQuality)
+    assertFalse(op.canManageInventory)
+  }
+
+  @Test
+  fun shiftScheduleHelper_resolvesShiftsAndFiltersMachinesRealtime() {
+    val opDay = EmployeeEntity(id = "e-day", fullName = "Петров", role = UserRole.OPERATOR.name, pinHash = "x", hourlyRate = 100.0, shiftType = "SHIFT_12_DAY")
+    val opNight = EmployeeEntity(id = "e-night", fullName = "Иванов", role = UserRole.OPERATOR.name, pinHash = "x", hourlyRate = 100.0, shiftType = "SHIFT_12_NIGHT")
+    val empMap = listOf(opDay, opNight).associateBy { it.id }
+
+    val dateIso = "2026-12-27"
+    val ts = TimesheetEntryEntity(id = "e-day_$dateIso", employeeId = "e-day", dateIso = dateIso, shiftTemplateId = "s", shiftLabel = "5/2", plannedHours = 8.0, actualHours = 8.0)
+
+    val m1 = MachineEntity(id = "m1", code = "ЧПУ-01", name = "Haas", machineType = "Токарный", workshop = "Цех 1", status = MachineStatus.RUNNING.name, assignedOperatorId = "e-day")
+    val m2 = MachineEntity(id = "m2", code = "ЧПУ-02", name = "DMG", machineType = "Фрезерный", workshop = "Цех 2", status = MachineStatus.PAUSED.name, assignedOperatorId = "e-night")
+    val m3 = MachineEntity(id = "m3", code = "ЧПУ-03", name = "Doosan", machineType = "Токарный", workshop = "Цех 1", status = MachineStatus.IDLE.name, assignedOperatorId = null)
+
+    val all = listOf(m1, m2, m3)
+    assertEquals(1, com.example.domain.ShiftScheduleHelper.filterMachinesRealtime(all, empMap, listOf(ts), dateIso, workshopFilter = "Цех 2").size)
+    assertEquals(listOf("m1"), com.example.domain.ShiftScheduleHelper.filterMachinesRealtime(all, empMap, listOf(ts), dateIso, statusFilter = MachineStatus.RUNNING).map { it.id })
+    // Timesheet override changes e-day from Д12 to 5/2 on dateIso
+    assertEquals(listOf("m1"), com.example.domain.ShiftScheduleHelper.filterMachinesRealtime(all, empMap, listOf(ts), dateIso, shiftFilter = "5/2").map { it.id })
+    assertEquals(listOf("m2"), com.example.domain.ShiftScheduleHelper.filterMachinesRealtime(all, empMap, listOf(ts), dateIso, shiftFilter = "Н12").map { it.id })
+    assertEquals(listOf("m3"), com.example.domain.ShiftScheduleHelper.filterMachinesRealtime(all, empMap, listOf(ts), dateIso, shiftFilter = com.example.domain.ShiftScheduleHelper.SHIFT_UNASSIGNED_KEY).map { it.id })
+  }
+
+  @Test
+  fun inventoryCsvCodec_parsesStockAndMovementsWithSanitization() {
+    val stockCsv =
+      "\uFEFFAртикул;Наименование;Категория;Марка;Ø мм;Длина мм;Остаток;Мин. остаток;Ед.;Стеллаж/место\n" +
+        "'=BR-45;Пруток Ст.45;Пруток;Сталь 45;40;3000;15;4;шт;А-1\n" +
+        ";;;Сталь;;;\n" // invalid empty row skipped
+    val parsedStock = com.example.domain.InventoryCsvCodec.parseInventoryCsv(stockCsv)
+    assertEquals(1, parsedStock.rows.size)
+    assertEquals(1, parsedStock.skippedLines)
+    assertEquals("=BR-45", parsedStock.rows[0].sku)
+    assertEquals(InventoryCategory.BAR_STOCK, parsedStock.rows[0].category)
+    assertEquals(15.0, parsedStock.rows[0].quantity, 0.001)
+
+    val mvCsv =
+      "Операція;Артикул або Позиція;Кількість;Співробітник;Верстат;Коментар\n" +
+        "Прихід;BR-45;5;Мельник;;Накладна 1\n" +
+        "Видача;CNMG-12;2;Петров;ЧПУ-01;Заміна"
+    val parsedMv = com.example.domain.InventoryCsvCodec.parseMovementsCsv(mvCsv)
+    assertEquals(2, parsedMv.rows.size)
+    assertEquals(MovementType.RECEIPT, parsedMv.rows[0].type)
+    assertEquals(5.0, parsedMv.rows[0].amount, 0.001)
+    assertEquals(MovementType.ISSUE, parsedMv.rows[1].type)
+    assertEquals("ЧПУ-01", parsedMv.rows[1].machineCode)
+  }
+
+  @Test
+  fun planningAndMaintenanceEngine_computesEtaSmedAndMaintenanceAlerts() {
+    val now = 2_000_000_000L
+    val machineSetup =
+      MachineEntity(
+        id = "m-1",
+        code = "ЧПУ-01",
+        name = "Haas",
+        machineType = "Токарный",
+        status = MachineStatus.SETUP.name,
+        currentOrder = "Вал-24",
+        targetQty = 50,
+        completedQty = 10,
+        cycleTimeSec = 30,
+        elapsedRunMillis = 3_600_000L * 2, // 2h run
+        baseMotoHours = 100.0, // total 102.0 m/h
+        setupTargetMin = 20,
+        setupElapsedMillis = 10 * 60_000L, // 10 min already elapsed -> 10 min setup remaining
+        setupStartedAtMillis = now - 7 * 60_000L, // total 17 min (85% -> WARNING)
+        programNumber = "O0100",
+        setupNotes = "G54 / 3-кулач.",
+      )
+    val queued =
+      ProductionOrderEntity(
+        id = "ord-q1",
+        machineId = "m-1",
+        partCode = "Втулка-40",
+        targetQty = 20,
+        completedQty = 0,
+        cycleTimeSec = 45,
+        priority = 2,
+        status = "QUEUED",
+      )
+
+    // Remaining active = 40 * 30s = 1200s; remaining setup offset = (20-17)*60 = 180s -> 1380s
+    val eta = com.example.domain.PlanningAndMaintenanceEngine.computeOrderEta(machineSetup, listOf(queued), now)
+    assertEquals(40, eta.remainingParts)
+    assertEquals(1200L, eta.activeRemainingSec)
+    assertEquals(now + 1380_000L, eta.activeEtaMillis)
+    assertEquals(1, eta.queuedCount)
+    assertEquals(900L, eta.queuedTotalSec)
+    assertEquals(now + (1380L + 900L) * 1000L, eta.totalQueueEtaMillis)
+    assertFalse(eta.isBlocked)
+
+    // SMED warning vs exceeded
+    val smedWarn = com.example.domain.PlanningAndMaintenanceEngine.evaluateSmed(machineSetup, now)
+    assertEquals(com.example.domain.SmedLevel.WARNING, smedWarn.level)
+    assertTrue(smedWarn.isInSetup)
+
+    val machineExceeded = machineSetup.copy(id = "m-2", code = "ЧПУ-02", setupStartedAtMillis = now - 15 * 60_000L) // 10 + 15 = 25m > 20m
+    val smedExceeded = com.example.domain.PlanningAndMaintenanceEngine.evaluateSmed(machineExceeded, now)
+    assertEquals(com.example.domain.SmedLevel.EXCEEDED, smedExceeded.level)
+    assertEquals(5L, smedExceeded.overrunMin)
+
+    val workshopSmed = com.example.domain.PlanningAndMaintenanceEngine.evaluateWorkshopSmed(listOf(machineSetup, machineExceeded), now)
+    assertEquals(2, workshopSmed.activeSetupMachines.size)
+    assertEquals(1, workshopSmed.exceededCount)
+
+    // Maintenance tasks: m-1 has 102.0 moto-hours
+    val tOverdue =
+      com.example.data.MaintenanceTaskEntity(
+        id = "mnt-1",
+        machineId = "m-1",
+        machineCode = "ЧПУ-01",
+        title = "Замена масла",
+        intervalHours = 100.0,
+        warningBeforeHours = 15.0,
+        lastDoneMotoHours = 0.0,
+      )
+    val tDueSoon =
+      com.example.data.MaintenanceTaskEntity(
+        id = "mnt-2",
+        machineId = "m-1",
+        machineCode = "ЧПУ-01",
+        title = "Чистка фильтра СОЖ",
+        intervalHours = 50.0,
+        warningBeforeHours = 15.0,
+        lastDoneMotoHours = 60.0, // due at 110 -> 8h remaining <= 15h
+      )
+    val tOk =
+      com.example.data.MaintenanceTaskEntity(
+        id = "mnt-3",
+        machineId = "m-1",
+        machineCode = "ЧПУ-01",
+        title = "Ревизия шпинделя",
+        intervalHours = 500.0,
+        warningBeforeHours = 30.0,
+        lastDoneMotoHours = 50.0, // due at 550 -> 448h remaining
+      )
+
+    val evaluated =
+      com.example.domain.PlanningAndMaintenanceEngine.evaluateAllMaintenanceTasks(
+        tasks = listOf(tOk, tDueSoon, tOverdue),
+        machines = listOf(machineSetup),
+        nowMillis = now,
+      )
+    assertEquals(com.example.domain.MaintenanceStatus.OVERDUE, evaluated[0].status)
+    assertEquals(com.example.domain.MaintenanceStatus.DUE_SOON, evaluated[1].status)
+    assertEquals(com.example.domain.MaintenanceStatus.OK, evaluated[2].status)
+
+    val maintSummary = com.example.domain.PlanningAndMaintenanceEngine.summarizeWorkshopMaintenance(evaluated)
+    assertEquals(1, maintSummary.overdueCount)
+    assertEquals(1, maintSummary.dueSoonCount)
+    assertEquals(1, maintSummary.okCount)
+    assertEquals(2, maintSummary.urgentTasks.size)
+  }
+
+  @Test
+  fun syncMerge_preservesSetupCardsAndMaintenanceTasks() {
+    val m =
+      MachineEntity(
+        id = "m-1",
+        code = "ЧПУ-01",
+        name = "Haas",
+        machineType = "Токарный",
+        programNumber = "O0777",
+        setupNotes = "Патрон Ø200, G54",
+        drawingPhotoPath = "/tmp/drawing.jpg",
+        setupTargetMin = 25,
+        setupElapsedMillis = 900_000L,
+        setupStartedAtMillis = 1000L,
+        baseMotoHours = 342.5,
+      )
+    val ord =
+      ProductionOrderEntity(
+        id = "ord-1",
+        machineId = "m-1",
+        partCode = "Корпус-12",
+        programNumber = "O0888",
+        setupNotes = "Тиски 160",
+        drawingPhotoPath = "/tmp/ord_drw.jpg",
+        setupTargetMin = 35,
+      )
+    val mntLocal =
+      com.example.data.MaintenanceTaskEntity(
+        id = "mnt-1",
+        machineId = "m-1",
+        machineCode = "ЧПУ-01",
+        title = "Замена фильтра",
+        intervalHours = 200.0,
+        lastDoneMotoHours = 150.0,
+        version = 1L,
+        updatedAt = 1000L,
+        synced = false,
+      )
+    val mntRemoteNewer = mntLocal.copy(lastDoneMotoHours = 342.5, version = 2L, updatedAt = 2000L, synced = false)
+
+    val snap = WorkshopSnapshot(machines = listOf(m), productionOrders = listOf(ord), maintenanceTasks = listOf(mntLocal))
+    val pending = PendingSyncSummary.fromData(maintenanceTasks = listOf(mntLocal))
+    assertEquals(1, pending.maintenanceTasks)
+    assertEquals(1, pending.total)
+
+    val merged =
+      SyncMergeEngine.merge(
+        local = snap,
+        remote = WorkshopSnapshot(maintenanceTasks = listOf(mntRemoteNewer)),
+      )
+    assertEquals(1, merged.snapshot.maintenanceTasks.size)
+    assertEquals(342.5, merged.snapshot.maintenanceTasks.first().lastDoneMotoHours, 0.01)
+    assertTrue(merged.snapshot.maintenanceTasks.first().synced)
+    assertEquals("O0777", merged.snapshot.machines.first().programNumber)
+    assertEquals(342.5, merged.snapshot.machines.first().baseMotoHours, 0.01)
+    assertEquals("O0888", merged.snapshot.productionOrders.first().programNumber)
+  }
+
+  @Test
+  fun toolAndMaintenanceAlertEngine_triggersBelow10PctLifeAndDeduplicatesWithEscalation() {
+    val now = 2_000_000_000L
+    // Insert limit = 120 parts. At 105 parts -> wearPct = 87.5% -> remaining = 12.5% (>=10% -> no alert)
+    val machineSafe =
+      MachineEntity(
+        id = "m-safe",
+        code = "ЧПУ-01",
+        name = "Haas",
+        machineType = "Токарный",
+        workshop = "Цех 1",
+        completedQty = 105,
+        cycleTimeSec = 30,
+        elapsedRunMillis = 3_600_000L, // 1.0 h
+        baseMotoHours = 100.0, // total 101.0 m/h
+      )
+    // At 112 parts -> wearPct = 93.33% -> remaining = 6.67% (<10% -> triggers alert!)
+    val machineCritical =
+      machineSafe.copy(
+        id = "m-crit",
+        code = "ЧПУ-02",
+        completedQty = 112,
+      )
+    val insert =
+      InventoryItemEntity(
+        id = "inv-ins",
+        sku = "CNMG-12",
+        name = "Пластина CNMG",
+        category = InventoryCategory.INSERT.name,
+        quantity = 10.0,
+      )
+    val mvSafe =
+      InventoryMovementEntity(
+        id = "mv-1",
+        itemId = "inv-ins",
+        itemName = "Пластина CNMG",
+        type = MovementType.ISSUE.name,
+        quantityDelta = -1.0,
+        balanceAfter = 10.0,
+        machineId = "m-safe",
+        machineCode = "ЧПУ-01",
+        createdAt = now - 3_600_000L * 2,
+      )
+    val mvCrit =
+      mvSafe.copy(
+        id = "mv-2",
+        machineId = "m-crit",
+        machineCode = "ЧПУ-02",
+      )
+
+    val taskDueSoon =
+      com.example.data.MaintenanceTaskEntity(
+        id = "mnt-1",
+        machineId = "m-safe",
+        machineCode = "ЧПУ-01",
+        title = "Замена фильтра СОЖ",
+        category = "СОЖ / Фильтры",
+        intervalHours = 50.0,
+        warningBeforeHours = 10.0,
+        lastDoneMotoHours = 56.0, // due at 106 -> 5h left <= 10h -> DUE_SOON
+        lastDoneAt = 1_000L,
+      )
+    val taskOk =
+      com.example.data.MaintenanceTaskEntity(
+        id = "mnt-2",
+        machineId = "m-safe",
+        machineCode = "ЧПУ-01",
+        title = "Проверка шпинделя",
+        intervalHours = 500.0,
+        warningBeforeHours = 25.0,
+        lastDoneMotoHours = 80.0, // due at 580 -> OK
+        lastDoneAt = 1_000L,
+      )
+
+    val eval =
+      com.example.domain.ToolAndMaintenanceAlertEngine.evaluateAll(
+        machines = listOf(machineSafe, machineCritical),
+        inventoryItems = listOf(insert),
+        movements = listOf(mvSafe, mvCrit),
+        maintenanceTasks = listOf(taskDueSoon, taskOk),
+        nowMillis = now,
+      )
+    assertEquals(1, eval.toolAlerts.size)
+    assertEquals("m-crit", eval.toolAlerts[0].forecast.machineId)
+    assertTrue(eval.toolAlerts[0].remainingLifePct < 10.0)
+    assertEquals(1, eval.maintenanceAlerts.size)
+    assertEquals("mnt-1", eval.maintenanceAlerts[0].evaluated.task.id)
+    assertEquals(com.example.domain.MaintenanceStatus.DUE_SOON, eval.maintenanceAlerts[0].evaluated.status)
+
+    // Initial filter: both Push and Telegram see pending alerts
+    val pushFirst =
+      com.example.domain.ToolAndMaintenanceAlertEngine.filterPendingForChannel(
+        com.example.domain.ToolAndMaintenanceAlertEngine.CHANNEL_PUSH,
+        eval,
+        emptyMap(),
+        now,
+      )
+    assertEquals(1, pushFirst.toolAlerts.size)
+    assertEquals(1, pushFirst.maintenanceAlerts.size)
+
+    // Record sent timestamps -> within cooldown window no duplicate fires on Push, while TG remains pending
+    val sentMap =
+      mapOf(
+        com.example.domain.ToolAndMaintenanceAlertEngine.scopedKey(
+          com.example.domain.ToolAndMaintenanceAlertEngine.CHANNEL_PUSH,
+          eval.toolAlerts[0].key,
+        ) to now,
+        com.example.domain.ToolAndMaintenanceAlertEngine.scopedKey(
+          com.example.domain.ToolAndMaintenanceAlertEngine.CHANNEL_PUSH,
+          eval.maintenanceAlerts[0].key,
+        ) to now,
+      )
+    val pushRetrySoon =
+      com.example.domain.ToolAndMaintenanceAlertEngine.filterPendingForChannel(
+        com.example.domain.ToolAndMaintenanceAlertEngine.CHANNEL_PUSH,
+        eval,
+        sentMap,
+        now + 60_000L,
+      )
+    assertTrue(pushRetrySoon.isEmpty)
+
+    val tgFirst =
+      com.example.domain.ToolAndMaintenanceAlertEngine.filterPendingForChannel(
+        com.example.domain.ToolAndMaintenanceAlertEngine.CHANNEL_TELEGRAM,
+        eval,
+        sentMap,
+        now + 60_000L,
+      )
+    assertEquals(1, tgFirst.toolAlerts.size)
+    assertEquals(1, tgFirst.maintenanceAlerts.size)
+
+    // Escalate DUE_SOON -> OVERDUE (+6h moto-hours): new key bypasses DUE_SOON cooldown immediately
+    val machineOverdue = machineSafe.copy(baseMotoHours = 107.0) // total 108.0 > 106.0 -> OVERDUE
+    val evalEscalated =
+      com.example.domain.ToolAndMaintenanceAlertEngine.evaluateAll(
+        machines = listOf(machineOverdue, machineCritical),
+        inventoryItems = listOf(insert),
+        movements = listOf(mvSafe, mvCrit),
+        maintenanceTasks = listOf(taskDueSoon, taskOk),
+        nowMillis = now + 60_000L,
+      )
+    val pushEscalated =
+      com.example.domain.ToolAndMaintenanceAlertEngine.filterPendingForChannel(
+        com.example.domain.ToolAndMaintenanceAlertEngine.CHANNEL_PUSH,
+        evalEscalated,
+        sentMap,
+        now + 60_000L,
+      )
+    assertEquals(0, pushEscalated.toolAlerts.size)
+    assertEquals(1, pushEscalated.maintenanceAlerts.size)
+    assertEquals(com.example.domain.MaintenanceStatus.OVERDUE, pushEscalated.maintenanceAlerts[0].evaluated.status)
+
+    // Issuing a fresh tool resets lastIssuedAt -> alert key drops and clears during pruning
+    val mvNewTool = mvCrit.copy(id = "mv-3", createdAt = now + 120_000L)
+    val evalNewTool =
+      com.example.domain.ToolAndMaintenanceAlertEngine.evaluateAll(
+        machines = listOf(machineSafe, machineCritical.copy(completedQty = 5)),
+        inventoryItems = listOf(insert),
+        movements = listOf(mvSafe, mvNewTool),
+        maintenanceTasks = listOf(taskOk),
+        nowMillis = now + 120_000L,
+      )
+    assertTrue(evalNewTool.toolAlerts.isEmpty())
+    assertTrue(evalNewTool.maintenanceAlerts.isEmpty())
+    val pruned =
+      com.example.domain.ToolAndMaintenanceAlertEngine.pruneCooldowns(
+        sentMap,
+        evalNewTool.activeKeys,
+        now + 120_000L,
+      )
+    assertTrue(pruned.isEmpty())
+  }
+
+  @Test
+  fun telegramBotFormatter_formatsToolLifeAndMaintenanceAlertsSafely() {
+    val forecast =
+      com.example.domain.ToolWearForecastItem(
+        itemId = "inv-1",
+        itemName = "Фреза <Ø10>",
+        sku = "EM&10",
+        category = InventoryCategory.END_MILL,
+        machineId = "m-1",
+        machineCode = "ЧПУ-03",
+        workshop = "Цех 1",
+        partsUsed = 205,
+        partsLimit = 220,
+        hoursUsed = 5.6,
+        hoursLimit = 6.0,
+        wearPct = 93.2,
+        remainingParts = 15,
+        remainingHours = 0.4,
+        estimatedReplaceInHours = 0.4,
+        lastIssuedAt = 1_000L,
+        level = com.example.domain.ToolWearLevel.CRITICAL,
+      )
+    val toolHtml = com.example.domain.TelegramBotFormatter.formatToolLifeAlert(forecast, 6.8, AppLanguage.RU)
+    assertTrue(toolHtml.contains("<10%"))
+    assertTrue(toolHtml.contains("Фреза &lt;Ø10&gt;"))
+    assertTrue(toolHtml.contains("EM&amp;10"))
+    assertTrue(toolHtml.contains("6.8%"))
+    assertFalse(toolHtml.contains("₽"))
+
+    val ev =
+      com.example.domain.EvaluatedMaintenanceTask(
+        task =
+          com.example.data.MaintenanceTaskEntity(
+            id = "mnt-9",
+            machineId = "m-1",
+            machineCode = "ЧПУ-03",
+            title = "Замена <масла>",
+            category = "Шпиндель",
+            intervalHours = 200.0,
+            lastDoneMotoHours = 100.0,
+            notes = "Проверить сальник",
+          ),
+        currentMotoHours = 305.5,
+        elapsedSinceDoneHours = 205.5,
+        nextDueMotoHours = 300.0,
+        remainingHours = -5.5,
+        progressFraction = 1.0f,
+        status = com.example.domain.MaintenanceStatus.OVERDUE,
+      )
+    val maintHtml = com.example.domain.TelegramBotFormatter.formatMaintenanceAlert(ev, AppLanguage.UK)
+    assertTrue(maintHtml.contains("ПРОСТРОЧЕНО"))
+    assertTrue(maintHtml.contains("Замена &lt;масла&gt;"))
+    assertTrue(maintHtml.contains("+5.5"))
+    assertFalse(maintHtml.contains("₽"))
+  }
+
+  @Test
+  fun syncMergeEngine_mergesTechCardsByVersionAndTimestamp() {
+    val localOld =
+      com.example.data.TechCardEntity(
+        id = "tc-10",
+        partCode = "Вал-10",
+        programNumber = "O0010",
+        programVersion = "1.0",
+        isActiveVersion = true,
+        updatedAt = 1_000L,
+        version = 1L,
+        synced = false,
+      )
+    val remoteNewer =
+      localOld.copy(
+        programVersion = "1.1",
+        setupNotes = "Обновлена подача",
+        updatedAt = 2_000L,
+        version = 2L,
+        synced = false,
+      )
+    val remoteArchived =
+      com.example.data.TechCardEntity(
+        id = "tc-10-arch",
+        partCode = "Вал-10",
+        programNumber = "O0010",
+        programVersion = "0.9",
+        isActiveVersion = false,
+        updatedAt = 500L,
+        version = 1L,
+        synced = false,
+      )
+
+    val summary = PendingSyncSummary.fromData(techCards = listOf(localOld, remoteArchived))
+    assertEquals(2, summary.techCards)
+    assertEquals(2, summary.total)
+
+    val report =
+      SyncMergeEngine.merge(
+        local = WorkshopSnapshot(techCards = listOf(localOld)),
+        remote = WorkshopSnapshot(techCards = listOf(remoteNewer, remoteArchived)),
+      )
+    assertEquals(2, report.techCardsMerged)
+    assertEquals(2, report.snapshot.techCards.size)
+    // Active version sorted ahead of archived for the same partCode
+    assertEquals("tc-10", report.snapshot.techCards[0].id)
+    assertEquals("1.1", report.snapshot.techCards[0].programVersion)
+    assertTrue(report.snapshot.techCards[0].synced)
+    assertFalse(report.snapshot.techCards[1].isActiveVersion)
+    assertTrue(report.snapshot.techCards[1].synced)
+  }
+
+  @Test
+  fun planningAndMaintenanceEngine_computeNextStop_picksNearestBetweenBarAndSeries() {
+    // Case 1: Bar runs out before series ends -> BAR_EMPTY, critical (2 parts * 60s = 120s <= 3min)
+    val barFirst =
+      MachineEntity(
+        id = "m-bar",
+        code = "ЧПУ-01",
+        name = "Haas",
+        machineType = "Токарный",
+        currentOrder = "Вал-10",
+        targetQty = 50,
+        completedQty = 10, // 40 series parts left
+        cycleTimeSec = 60,
+        barStockEnabled = true,
+        barLengthMm = 1000.0,
+        partLengthMm = 47.0,
+        cutoffMm = 3.0, // pitch = 50mm
+        barRemainingMm = 120.0, // floor(120/50) = 2 parts left
+      )
+    val barStop = com.example.domain.PlanningAndMaintenanceEngine.computeNextStop(barFirst)
+    assertEquals(com.example.domain.NextStopReason.BAR_EMPTY, barStop.reason)
+    assertEquals(2, barStop.remainingParts)
+    assertEquals(120L, barStop.remainingSec)
+    assertEquals(2, barStop.barPartsLeft)
+    assertEquals(40, barStop.seriesPartsLeft)
+    assertTrue(barStop.isUrgent)
+    assertTrue(barStop.isCritical)
+
+    // Case 2: Series ends before bar runs out -> SERIES_END, urgent (6 parts * 60s = 360s <= 15min, not critical)
+    val seriesFirst = barFirst.copy(completedQty = 44, barRemainingMm = 900.0) // 6 series vs 18 bar
+    val seriesStop = com.example.domain.PlanningAndMaintenanceEngine.computeNextStop(seriesFirst)
+    assertEquals(com.example.domain.NextStopReason.SERIES_END, seriesStop.reason)
+    assertEquals(6, seriesStop.remainingParts)
+    assertEquals(360L, seriesStop.remainingSec)
+    assertTrue(seriesStop.isUrgent)
+    assertFalse(seriesStop.isCritical)
+
+    // Case 3: Bar disabled, long series remaining -> SERIES_END, not urgent
+    val noBar =
+      barFirst.copy(
+        barStockEnabled = false,
+        targetQty = 100,
+        completedQty = 20,
+        cycleTimeSec = 60,
+      )
+    val noBarStop = com.example.domain.PlanningAndMaintenanceEngine.computeNextStop(noBar)
+    assertEquals(com.example.domain.NextStopReason.SERIES_END, noBarStop.reason)
+    assertEquals(80, noBarStop.remainingParts)
+    assertEquals(4800L, noBarStop.remainingSec)
+    assertNull(noBarStop.barPartsLeft)
+    assertFalse(noBarStop.isUrgent)
+    assertFalse(noBarStop.isCritical)
+
+    // Case 4: No order and bar disabled -> NONE
+    val idle =
+      MachineEntity(
+        id = "m-idle",
+        code = "ЧПУ-09",
+        name = "Idle",
+        machineType = "Токарный",
+        currentOrder = "",
+        targetQty = 0,
+        barStockEnabled = false,
+      )
+    val noneStop = com.example.domain.PlanningAndMaintenanceEngine.computeNextStop(idle)
+    assertEquals(com.example.domain.NextStopReason.NONE, noneStop.reason)
+    assertEquals(0, noneStop.remainingParts)
+    assertEquals(0L, noneStop.remainingSec)
+    assertFalse(noneStop.isUrgent)
+    assertFalse(noneStop.isCritical)
+  }
+
+  @Test
+  fun telegramBotFormatter_formatMachineDetail_escapesHtmlAndIncludesKeyMetrics() {
+    val now = 2_000_000_000L
+    val machine =
+      MachineEntity(
+        id = "m-1",
+        code = "ЧПУ<01>",
+        name = "Haas & Co",
+        workshop = "Цех <A>",
+        machineType = "Токарный",
+        status = MachineStatus.PAUSED.name,
+        currentDowntimeReasonCode = 2,
+        currentOrder = "Вал & Шпиндель",
+        targetQty = 100,
+        completedQty = 40,
+        scrapQty = 3,
+        cycleTimeSec = 60,
+        elapsedRunMillis = 3_600_000L,
+        baseMotoHours = 120.0,
+        barStockEnabled = true,
+        barLengthMm = 1000.0,
+        partLengthMm = 47.0,
+        cutoffMm = 3.0,
+        barRemainingMm = 260.0, // 5 parts left < 60 series parts -> BAR_EMPTY
+        barTotalCount = 4,
+        autoPauseOnLowBar = true,
+        programNumber = "O<100>",
+        setupNotes = "G54 & патрон",
+        setupTargetMin = 20,
+      )
+    val overdue =
+      com.example.domain.EvaluatedMaintenanceTask(
+        task =
+          com.example.data.MaintenanceTaskEntity(
+            id = "mnt-1",
+            machineId = "m-1",
+            machineCode = "ЧПУ<01>",
+            title = "Замена <масла>",
+            category = "Шпиндель",
+            intervalHours = 100.0,
+            lastDoneMotoHours = 10.0,
+          ),
+        currentMotoHours = 121.0,
+        elapsedSinceDoneHours = 111.0,
+        nextDueMotoHours = 110.0,
+        remainingHours = -11.0,
+        progressFraction = 1f,
+        status = com.example.domain.MaintenanceStatus.OVERDUE,
+      )
+
+    val htmlRu =
+      com.example.domain.TelegramBotFormatter.formatMachineDetail(
+        machine = machine,
+        operatorName = "Петров <И.>",
+        queuedOrdersCount = 2,
+        openSosCount = 1,
+        evaluatedMaint = listOf(overdue),
+        nowMillis = now,
+        lang = AppLanguage.RU,
+        senderName = "Мастер & Админ",
+      )
+    assertTrue(htmlRu.contains("ЧПУ&lt;01&gt;"))
+    assertTrue(htmlRu.contains("Haas &amp; Co"))
+    assertTrue(htmlRu.contains("Цех &lt;A&gt;"))
+    assertTrue(htmlRu.contains("Петров &lt;И.&gt;"))
+    assertTrue(htmlRu.contains("Вал &amp; Шпиндель"))
+    assertTrue(htmlRu.contains("До конца прутка"))
+    assertTrue(htmlRu.contains("автопауза"))
+    assertTrue(htmlRu.contains("O&lt;100&gt;"))
+    assertTrue(htmlRu.contains("G54 &amp; патрон"))
+    assertTrue(htmlRu.contains("121.0 м/ч"))
+    assertTrue(htmlRu.contains("Замена &lt;масла&gt;"))
+    assertTrue(htmlRu.contains("ПРОСРОЧЕНО"))
+    assertTrue(htmlRu.contains("Очередь заказов"))
+    assertTrue(htmlRu.contains("Мастер &amp; Админ"))
+    assertFalse(htmlRu.contains("₽"))
+
+    val htmlUk =
+      com.example.domain.TelegramBotFormatter.formatMachineDetail(
+        machine = machine,
+        operatorName = "Коваленко",
+        queuedOrdersCount = 0,
+        openSosCount = 0,
+        evaluatedMaint = emptyList(),
+        nowMillis = now,
+        lang = AppLanguage.UK,
+      )
+    assertTrue(htmlUk.contains("До кінця прутка"))
+    assertTrue(htmlUk.contains("121.0 м/г"))
+    assertFalse(htmlUk.contains("₽"))
+  }
 }
+
 

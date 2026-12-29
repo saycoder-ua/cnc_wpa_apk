@@ -61,6 +61,8 @@ class WorkshopPreferences(context: Context) {
       tgNotifyPause = prefs.getBoolean(KEY_TG_PAUSE, true),
       tgNotifyLowBar = prefs.getBoolean(KEY_TG_LOW_BAR, true),
       tgNotifyShiftReport = prefs.getBoolean(KEY_TG_SHIFT, true),
+      tgNotifyToolMaint = prefs.getBoolean(KEY_TG_TOOL_MAINT, true),
+      pushNotifyToolMaint = prefs.getBoolean(KEY_PUSH_TOOL_MAINT, true),
       googleSheetsWebhookUrl = prefs.getString(KEY_GS_URL, "") ?: "",
       darkTheme = prefs.getBoolean(KEY_DARK_THEME, true),
       lastSyncAt = prefs.getLong(KEY_LAST_SYNC, 0L),
@@ -89,6 +91,8 @@ class WorkshopPreferences(context: Context) {
       .putBoolean(KEY_TG_PAUSE, config.tgNotifyPause)
       .putBoolean(KEY_TG_LOW_BAR, config.tgNotifyLowBar)
       .putBoolean(KEY_TG_SHIFT, config.tgNotifyShiftReport)
+      .putBoolean(KEY_TG_TOOL_MAINT, config.tgNotifyToolMaint)
+      .putBoolean(KEY_PUSH_TOOL_MAINT, config.pushNotifyToolMaint)
       .putString(KEY_GS_URL, config.googleSheetsWebhookUrl.trim())
       .putBoolean(KEY_DARK_THEME, config.darkTheme)
       .putLong(KEY_LAST_SYNC, config.lastSyncAt)
@@ -124,12 +128,17 @@ class WorkshopPreferences(context: Context) {
               canControlMachines = obj.optBoolean("canControlMachines", def.canControlMachines),
               canControlAllMachines =
                 obj.optBoolean("canControlAllMachines", def.canControlAllMachines),
+              canViewInventory = obj.optBoolean("canViewInventory", def.canViewInventory),
+              canManageInventory = obj.optBoolean("canManageInventory", def.canManageInventory),
+              canViewQuality = obj.optBoolean("canViewQuality", def.canViewQuality),
+              canInspectQuality = obj.optBoolean("canInspectQuality", def.canInspectQuality),
               canReportScrap = obj.optBoolean("canReportScrap", def.canReportScrap),
               canUseSos = obj.optBoolean("canUseSos", def.canUseSos),
               canAcceptSos = obj.optBoolean("canAcceptSos", def.canAcceptSos),
               canViewTimesheet = obj.optBoolean("canViewTimesheet", def.canViewTimesheet),
               canViewAllTimesheets = obj.optBoolean("canViewAllTimesheets", def.canViewAllTimesheets),
               canEditTimesheet = obj.optBoolean("canEditTimesheet", def.canEditTimesheet),
+              canViewAnalytics = obj.optBoolean("canViewAnalytics", def.canViewAnalytics),
               canExportReports = obj.optBoolean("canExportReports", def.canExportReports),
               canManageSettings = obj.optBoolean("canManageSettings", def.canManageSettings),
             )
@@ -149,17 +158,46 @@ class WorkshopPreferences(context: Context) {
           .put("canViewMachines", p.canViewMachines)
           .put("canControlMachines", p.canControlMachines)
           .put("canControlAllMachines", p.canControlAllMachines)
+          .put("canViewInventory", p.canViewInventory)
+          .put("canManageInventory", p.canManageInventory)
+          .put("canViewQuality", p.canViewQuality)
+          .put("canInspectQuality", p.canInspectQuality)
           .put("canReportScrap", p.canReportScrap)
           .put("canUseSos", p.canUseSos)
           .put("canAcceptSos", p.canAcceptSos)
           .put("canViewTimesheet", p.canViewTimesheet)
           .put("canViewAllTimesheets", p.canViewAllTimesheets)
           .put("canEditTimesheet", p.canEditTimesheet)
+          .put("canViewAnalytics", p.canViewAnalytics)
           .put("canExportReports", p.canExportReports)
           .put("canManageSettings", p.canManageSettings),
       )
     }
     prefs.edit().putString(KEY_PERMISSIONS_JSON, root.toString()).apply()
+  }
+
+  @Synchronized
+  fun loadAlertCooldowns(): Map<String, Long> {
+    val raw = prefs.getString(KEY_ALERT_COOLDOWNS_JSON, null) ?: return emptyMap()
+    return runCatching {
+        val obj = JSONObject(raw)
+        val result = mutableMapOf<String, Long>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+          val k = keys.next()
+          val ts = obj.optLong(k, 0L)
+          if (ts > 0L) result[k] = ts
+        }
+        result
+      }
+      .getOrDefault(emptyMap())
+  }
+
+  @Synchronized
+  fun saveAlertCooldowns(map: Map<String, Long>) {
+    val obj = JSONObject()
+    map.forEach { (k, v) -> obj.put(k, v) }
+    prefs.edit().putString(KEY_ALERT_COOLDOWNS_JSON, obj.toString()).apply()
   }
 
   companion object {
@@ -178,6 +216,8 @@ class WorkshopPreferences(context: Context) {
     private const val KEY_TG_PAUSE = "tg_pause"
     private const val KEY_TG_LOW_BAR = "tg_low_bar"
     private const val KEY_TG_SHIFT = "tg_shift"
+    private const val KEY_TG_TOOL_MAINT = "tg_tool_maint"
+    private const val KEY_PUSH_TOOL_MAINT = "push_tool_maint"
     private const val KEY_GS_URL = "gs_url"
     private const val KEY_DARK_THEME = "dark_theme"
     private const val KEY_LAST_SYNC = "last_sync"
@@ -189,5 +229,6 @@ class WorkshopPreferences(context: Context) {
     private const val KEY_LOCAL_SERVER_PORT = "local_server_port"
     private const val KEY_LOCAL_SERVER_KEY = "local_server_key"
     private const val KEY_TG_BOT_POLLING = "tg_bot_polling"
+    private const val KEY_ALERT_COOLDOWNS_JSON = "alert_cooldowns_json"
   }
 }

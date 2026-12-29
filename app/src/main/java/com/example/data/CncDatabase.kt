@@ -29,8 +29,10 @@ import java.util.UUID
       InventoryMovementEntity::class,
       ShiftChecklistEntity::class,
       QualityInspectionEntity::class,
+      MaintenanceTaskEntity::class,
+      TechCardEntity::class,
     ],
-  version = 6,
+  version = 8,
   exportSchema = false,
 )
 abstract class CncDatabase : RoomDatabase() {
@@ -48,6 +50,8 @@ abstract class CncDatabase : RoomDatabase() {
   abstract fun inventoryDao(): InventoryDao
   abstract fun shiftChecklistDao(): ShiftChecklistDao
   abstract fun qualityInspectionDao(): QualityInspectionDao
+  abstract fun maintenanceDao(): MaintenanceDao
+  abstract fun techCardDao(): TechCardDao
 
   companion object {
     @Volatile private var instance: CncDatabase? = null
@@ -166,6 +170,75 @@ abstract class CncDatabase : RoomDatabase() {
         }
       }
 
+    val MIGRATION_6_7 =
+      object : Migration(6, 7) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+          db.execSQL("ALTER TABLE machines ADD COLUMN programNumber TEXT NOT NULL DEFAULT ''")
+          db.execSQL("ALTER TABLE machines ADD COLUMN setupNotes TEXT NOT NULL DEFAULT ''")
+          db.execSQL("ALTER TABLE machines ADD COLUMN drawingPhotoPath TEXT NOT NULL DEFAULT ''")
+          db.execSQL("ALTER TABLE machines ADD COLUMN setupTargetMin INTEGER NOT NULL DEFAULT 30")
+          db.execSQL("ALTER TABLE machines ADD COLUMN setupElapsedMillis INTEGER NOT NULL DEFAULT 0")
+          db.execSQL("ALTER TABLE machines ADD COLUMN setupStartedAtMillis INTEGER NOT NULL DEFAULT 0")
+          db.execSQL("ALTER TABLE machines ADD COLUMN baseMotoHours REAL NOT NULL DEFAULT 0.0")
+          db.execSQL("ALTER TABLE production_orders ADD COLUMN programNumber TEXT NOT NULL DEFAULT ''")
+          db.execSQL("ALTER TABLE production_orders ADD COLUMN setupNotes TEXT NOT NULL DEFAULT ''")
+          db.execSQL("ALTER TABLE production_orders ADD COLUMN drawingPhotoPath TEXT NOT NULL DEFAULT ''")
+          db.execSQL("ALTER TABLE production_orders ADD COLUMN setupTargetMin INTEGER NOT NULL DEFAULT 30")
+          db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `maintenance_tasks` (
+              `id` TEXT NOT NULL,
+              `machineId` TEXT NOT NULL,
+              `machineCode` TEXT NOT NULL,
+              `title` TEXT NOT NULL,
+              `category` TEXT NOT NULL,
+              `intervalHours` REAL NOT NULL,
+              `warningBeforeHours` REAL NOT NULL,
+              `lastDoneMotoHours` REAL NOT NULL,
+              `lastDoneAt` INTEGER NOT NULL,
+              `lastDoneByName` TEXT NOT NULL,
+              `notes` TEXT NOT NULL,
+              `updatedAt` INTEGER NOT NULL,
+              `version` INTEGER NOT NULL,
+              `synced` INTEGER NOT NULL,
+              PRIMARY KEY(`id`)
+            )
+            """.trimIndent()
+          )
+        }
+      }
+
+    val MIGRATION_7_8 =
+      object : Migration(7, 8) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+          db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `tech_cards` (
+              `id` TEXT NOT NULL,
+              `partCode` TEXT NOT NULL,
+              `partName` TEXT NOT NULL,
+              `machineId` TEXT NOT NULL,
+              `machineCode` TEXT NOT NULL,
+              `programNumber` TEXT NOT NULL,
+              `programVersion` TEXT NOT NULL,
+              `material` TEXT NOT NULL,
+              `cycleTimeSec` INTEGER NOT NULL,
+              `setupTargetMin` INTEGER NOT NULL,
+              `setupNotes` TEXT NOT NULL,
+              `cuttingToolsNote` TEXT NOT NULL,
+              `drawingPhotoPath` TEXT NOT NULL,
+              `isActiveVersion` INTEGER NOT NULL,
+              `authorName` TEXT NOT NULL,
+              `updatedAt` INTEGER NOT NULL,
+              `version` INTEGER NOT NULL,
+              `synced` INTEGER NOT NULL,
+              PRIMARY KEY(`id`)
+            )
+            """.trimIndent()
+          )
+        }
+      }
+
     fun getInstance(context: Context): CncDatabase {
       return instance
         ?: synchronized(this) {
@@ -175,7 +248,14 @@ abstract class CncDatabase : RoomDatabase() {
                 CncDatabase::class.java,
                 "cnc_plus_wpa.db",
               )
-              .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+              .addMigrations(
+                MIGRATION_2_3,
+                MIGRATION_3_4,
+                MIGRATION_4_5,
+                MIGRATION_5_6,
+                MIGRATION_6_7,
+                MIGRATION_7_8,
+              )
               .fallbackToDestructiveMigration(dropAllTables = true)
               .build()
               .also { instance = it }
@@ -198,6 +278,8 @@ object WorkshopSeeder {
     val op1Id = "emp-op-1"
     val op2Id = "emp-op-2"
     val accId = "emp-acc-1"
+    val qcId = "emp-qc-1"
+    val storeId = "emp-store-1"
 
     val employees =
       listOf(
@@ -221,7 +303,7 @@ object WorkshopSeeder {
           role = UserRole.OPERATOR.name,
           pinHash = PinSecurity.hashPin("1111"),
           hourlyRate = 680.0,
-          shiftType = "SHIFT_12H",
+          shiftType = "SHIFT_12_DAY",
           telegramId = "",
           assignedMachineIds = "m-01,m-02,m-03",
           isActive = true,
@@ -235,9 +317,37 @@ object WorkshopSeeder {
           role = UserRole.OPERATOR.name,
           pinHash = PinSecurity.hashPin("2222"),
           hourlyRate = 710.0,
-          shiftType = "SHIFT_12H",
+          shiftType = "SHIFT_12_NIGHT",
           telegramId = "",
           assignedMachineIds = "m-04,m-05,m-06",
+          isActive = true,
+          mustChangePin = false,
+          accessKeyHash = PinSecurity.hashToken(PinSecurity.generateAccessKeyToken()),
+          updatedAt = now,
+        ),
+        EmployeeEntity(
+          id = qcId,
+          fullName = "Бондаренко Ольга",
+          role = UserRole.QC_INSPECTOR.name,
+          pinHash = PinSecurity.hashPin("4444"),
+          hourlyRate = 740.0,
+          shiftType = "SHIFT_5_2",
+          telegramId = "",
+          assignedMachineIds = "",
+          isActive = true,
+          mustChangePin = false,
+          accessKeyHash = PinSecurity.hashToken(PinSecurity.generateAccessKeyToken()),
+          updatedAt = now,
+        ),
+        EmployeeEntity(
+          id = storeId,
+          fullName = "Мельник Сергей",
+          role = UserRole.STOREKEEPER.name,
+          pinHash = PinSecurity.hashPin("5555"),
+          hourlyRate = 650.0,
+          shiftType = "SHIFT_5_2",
+          telegramId = "",
+          assignedMachineIds = "",
           isActive = true,
           mustChangePin = false,
           accessKeyHash = PinSecurity.hashToken(PinSecurity.generateAccessKeyToken()),
@@ -322,6 +432,11 @@ object WorkshopSeeder {
           barTotalCount = 4,
           autoPauseOnLowBar = true,
           barMaterialItemId = "inv-bar-1",
+          programNumber = "O4201_VAL420.NC",
+          setupNotes = "Кулачки Ø40, G54 торец +0.2 мм, вылет 72 мм. Черновой CNMG, чистовой VCMT.",
+          setupTargetMin = 25,
+          setupElapsedMillis = 1_140_000L, // 19 мин
+          baseMotoHours = 1248.5,
           updatedAt = now,
           updatedByDeviceId = deviceId,
         ),
@@ -349,6 +464,11 @@ object WorkshopSeeder {
           barTotalCount = 5,
           autoPauseOnLowBar = true,
           barMaterialItemId = "inv-bar-2",
+          programNumber = "O1180_VTULKA.NC",
+          setupNotes = "Цанга Ø32, расточной Ø16 T04, проверка Ø18 H7 калибром.",
+          setupTargetMin = 20,
+          setupElapsedMillis = 960_000L, // 16 мин
+          baseMotoHours = 980.2,
           updatedAt = now,
           updatedByDeviceId = deviceId,
         ),
@@ -377,6 +497,11 @@ object WorkshopSeeder {
           barTotalCount = 2,
           autoPauseOnLowBar = true,
           barMaterialItemId = "inv-bar-3",
+          programNumber = "O2044_M20_SS.NC",
+          setupNotes = "Нержавейка 12Х18Н10Т, резец резьбовой 16ER 1.5ISO T07, подача СОЖ max.",
+          setupTargetMin = 35,
+          setupElapsedMillis = 1_800_000L,
+          baseMotoHours = 1615.0,
           updatedAt = now,
           updatedByDeviceId = deviceId,
         ),
@@ -403,6 +528,11 @@ object WorkshopSeeder {
           barRemainingMm = 0.0,
           barTotalCount = 0,
           autoPauseOnLowBar = false,
+          programNumber = "O0740_KORPUS.NC",
+          setupNotes = "Тиски Lang #1-#2, привязка щупом Renishaw по центру заготовки (G54).",
+          setupTargetMin = 40,
+          setupElapsedMillis = 2_100_000L,
+          baseMotoHours = 742.8,
           updatedAt = now,
           updatedByDeviceId = deviceId,
         ),
@@ -424,6 +554,12 @@ object WorkshopSeeder {
           lastTickMillis = 0L,
           currentDowntimeReasonCode = 1,
           barStockEnabled = false,
+          programNumber = "O2051_BRACKET.NC",
+          setupNotes = "Нулевая точка G55 левый передний угол плиты, фреза Ø10 AlTiN T03 + сверло Ø6.8 T06.",
+          setupTargetMin = 25,
+          setupElapsedMillis = 0L,
+          setupStartedAtMillis = now - 1_140_000L, // Live SMED 19 min / 25 min target!
+          baseMotoHours = 518.4,
           updatedAt = now,
           updatedByDeviceId = deviceId,
         ),
@@ -452,6 +588,11 @@ object WorkshopSeeder {
           barTotalCount = 9,
           autoPauseOnLowBar = true,
           barMaterialItemId = "inv-bar-4",
+          programNumber = "O8045_CITIZEN.NC",
+          setupNotes = "Люнетная втулка Ø20, вылет 47 мм, масло режущее синтетика.",
+          setupTargetMin = 45,
+          setupElapsedMillis = 2_400_000L,
+          baseMotoHours = 2104.0,
           updatedAt = now,
           updatedByDeviceId = deviceId,
         ),
@@ -862,6 +1003,163 @@ object WorkshopSeeder {
     db.shiftHandoverDao().upsertAll(sampleHandovers)
     seedInventoryIfEmpty(db)
     seedQualityInspectionsIfEmpty(db)
+    seedMaintenanceIfEmpty(db)
+    seedTechCardsIfEmpty(db)
+  }
+
+  suspend fun seedTechCardsIfEmpty(db: CncDatabase) {
+    if (db.techCardDao().getAll().isNotEmpty()) return
+    val now = System.currentTimeMillis()
+    val dayMs = 86_400_000L
+    val samples =
+      listOf(
+        TechCardEntity(
+          id = "tc-1",
+          partCode = "Вал-420-А",
+          partName = "Вал приводной Ø24 h7",
+          machineId = "m-01",
+          machineCode = "ЧПУ-01",
+          programNumber = "O0420",
+          programVersion = "2.1",
+          material = "Ст.45 Ø40",
+          cycleTimeSec = 42,
+          setupTargetMin = 25,
+          setupNotes = "G54 Z0 от торца. Контроль биения ≤0.02 мм на длине 68 мм.",
+          cuttingToolsNote = "T1: CNMG 120408 (черновая); T2: DNMG 110404 (чистовая); T3: MGMN300-M (отрезка)",
+          isActiveVersion = true,
+          authorName = "Соколов Дмитрий",
+          updatedAt = now - 2 * dayMs,
+        ),
+        TechCardEntity(
+          id = "tc-1-old",
+          partCode = "Вал-420-А",
+          partName = "Вал приводной Ø24 h7",
+          machineId = "m-01",
+          machineCode = "ЧПУ-01",
+          programNumber = "O0420",
+          programVersion = "1.0",
+          material = "Ст.45 Ø40",
+          cycleTimeSec = 48,
+          setupTargetMin = 30,
+          setupNotes = "Архивная ревизия: увеличена подача чистового прохода в v2.1.",
+          cuttingToolsNote = "T1: CNMG 120408; T2: DNMG 110404",
+          isActiveVersion = false,
+          authorName = "Соколов Дмитрий",
+          updatedAt = now - 14 * dayMs,
+        ),
+        TechCardEntity(
+          id = "tc-2",
+          partCode = "Втулка-118",
+          partName = "Втулка дистанционная Ø32/Ø18 H7",
+          machineId = "m-02",
+          machineCode = "ЧПУ-02",
+          programNumber = "O0118",
+          programVersion = "1.4",
+          material = "Д16Т Ø36",
+          cycleTimeSec = 31,
+          setupTargetMin = 20,
+          setupNotes = "Расточка Ø18 H7 с корректором износа. Обдув стружки перед замером.",
+          cuttingToolsNote = "T1: CNMG 120408; T4: Сверло Ø16.5; T5: Расточной резец S12M",
+          isActiveVersion = true,
+          authorName = "Ковалёв Андрей",
+          updatedAt = now - 4 * dayMs,
+        ),
+        TechCardEntity(
+          id = "tc-3",
+          partCode = "Ось-8x45",
+          partName = "Ось штифтовая Ø8x45",
+          machineId = "m-06",
+          machineCode = "ЧПУ-06",
+          programNumber = "O0085",
+          programVersion = "3.0",
+          material = "40Х Ø10",
+          cycleTimeSec = 19,
+          setupTargetMin = 15,
+          setupNotes = "Автоподатчик прутка. Проверка торцевого биения каждые 50 шт.",
+          cuttingToolsNote = "T1: WNMG 060404; T3: MGMN300-M",
+          isActiveVersion = true,
+          authorName = "Морозова Елена",
+          updatedAt = now - dayMs,
+        ),
+      )
+    db.techCardDao().upsertAll(samples)
+  }
+
+  suspend fun seedMaintenanceIfEmpty(db: CncDatabase) {
+    if (db.maintenanceDao().getAll().isNotEmpty()) return
+    val now = System.currentTimeMillis()
+    val dayMs = 86_400_000L
+    val samples =
+      listOf(
+        MaintenanceTaskEntity(
+          id = "mnt-1",
+          machineId = "m-01",
+          machineCode = "ЧПУ-01",
+          title = "Заміна фільтрів і концентрату ЗОР",
+          category = "СОЖ / Фильтры",
+          intervalHours = 250.0,
+          warningBeforeHours = 20.0,
+          lastDoneMotoHours = 1015.0, // Current ~1250.7 -> next due 1265 (~14h left -> DUE_SOON)
+          lastDoneAt = now - 18 * dayMs,
+          lastDoneByName = "Ковалёв Андрей",
+          notes = "Рефрактометр 7% Blasocut",
+          updatedAt = now,
+        ),
+        MaintenanceTaskEntity(
+          id = "mnt-2",
+          machineId = "m-02",
+          machineCode = "ЧПУ-02",
+          title = "Перевірка мастила напрямних і патрона",
+          category = "Смазка / Направляющие",
+          intervalHours = 150.0,
+          warningBeforeHours = 15.0,
+          lastDoneMotoHours = 910.0, // Current ~983.8 -> ~76h left -> OK
+          lastDoneAt = now - 9 * dayMs,
+          lastDoneByName = "Ковалёв Андрей",
+          updatedAt = now,
+        ),
+        MaintenanceTaskEntity(
+          id = "mnt-3",
+          machineId = "m-03",
+          machineCode = "ЧПУ-03",
+          title = "ТО гідростанції та ременів приводу",
+          category = "Шпиндель / Охлаждение",
+          intervalHours = 500.0,
+          warningBeforeHours = 30.0,
+          lastDoneMotoHours = 1100.0, // Current ~1616.8 -> next due 1600 -> OVERDUE by ~16.8h!
+          lastDoneAt = now - 42 * dayMs,
+          lastDoneByName = "Соколов Дмитрий",
+          notes = "Заміна масла HLP-46 та перевірка тиску",
+          updatedAt = now,
+        ),
+        MaintenanceTaskEntity(
+          id = "mnt-4",
+          machineId = "m-04",
+          machineCode = "ЧПУ-04",
+          title = "Промивка чилера охолодження шпинделя",
+          category = "Шпиндель / Охлаждение",
+          intervalHours = 300.0,
+          warningBeforeHours = 25.0,
+          lastDoneMotoHours = 620.0, // Current ~746.1 -> ~174h left -> OK
+          lastDoneAt = now - 14 * dayMs,
+          lastDoneByName = "Морозова Елена",
+          updatedAt = now,
+        ),
+        MaintenanceTaskEntity(
+          id = "mnt-5",
+          machineId = "m-06",
+          machineCode = "ЧПУ-06",
+          title = "Ревізія сервоосі Z1 і пневмоблоку",
+          category = "Пневматика / Защита",
+          intervalHours = 200.0,
+          warningBeforeHours = 20.0,
+          lastDoneMotoHours = 1890.0, // Current ~2107.6 -> OVERDUE by ~17.6h!
+          lastDoneAt = now - 25 * dayMs,
+          lastDoneByName = "Соколов Дмитрий",
+          updatedAt = now,
+        ),
+      )
+    db.maintenanceDao().upsertAll(samples)
   }
 
   suspend fun seedQualityInspectionsIfEmpty(db: CncDatabase) {

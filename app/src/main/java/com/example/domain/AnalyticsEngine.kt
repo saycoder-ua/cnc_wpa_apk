@@ -20,6 +20,7 @@ data class MachineOee(
   val performance: Double,  // 0..1
   val quality: Double,      // 0..1
   val oee: Double,          // 0..1
+  val workshop: String = "",
 )
 
 data class ParetoReasonItem(
@@ -83,6 +84,7 @@ object AnalyticsEngine {
         performance = performance,
         quality = quality,
         oee = oee,
+        workshop = m.workshop,
       )
     }
   }

@@ -1,10 +1,17 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -14,21 +21,37 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.CloudQueue
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Engineering
+import androidx.compose.material.icons.outlined.FactCheck
+import androidx.compose.material.icons.outlined.Inventory2
+import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.ReportProblem
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material.icons.outlined.ZoomIn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -43,31 +66,48 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.example.data.AppLanguage
 import com.example.data.EmployeeEntity
 import com.example.data.InventoryCategory
 import com.example.data.InventoryItemEntity
 import com.example.data.LocalStrings
 import com.example.data.MachineEntity
+import com.example.data.MachineStatus
+import com.example.data.MaintenanceTaskEntity
 import com.example.data.MovementType
 import com.example.data.ShiftChecklistEntity
+import com.example.data.SosCategory
 import com.example.data.SyncStateKind
 import com.example.data.localizedLabel
 import com.example.domain.CheckItemResult
+import com.example.domain.EvaluatedMaintenanceTask
 import com.example.domain.FormatUtils
 import com.example.domain.InventoryCalculator
+import com.example.domain.MaintenanceStatus
+import com.example.domain.PlanningAndMaintenanceEngine
 import com.example.domain.ShiftChecklistHelper
+import com.example.domain.SmedLevel
 import com.example.sync.PendingSyncSummary
+import com.example.ui.components.PhotoAttachmentControl
 import com.example.ui.components.StatusPill
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.StatusAlarm
 import com.example.ui.theme.StatusPaused
 import com.example.ui.theme.StatusRunning
+import com.example.ui.theme.StatusSetup
+import com.example.util.DefectPhotoStorage
 
 @Composable
 fun PreShiftChecklistDialog(
@@ -561,6 +601,8 @@ fun SyncQueueDialog(
         if (summary.inventoryItems > 0) SyncQueueRow(if (uk) "Склад (позиції)" else "Склад (позиции)", summary.inventoryItems)
         if (summary.inventoryMovements > 0) SyncQueueRow(if (uk) "Склад (рух)" else "Склад (движения)", summary.inventoryMovements)
         if (summary.shiftChecklists > 0) SyncQueueRow(if (uk) "Чек-листи" else "Чек-листы", summary.shiftChecklists)
+        if (summary.maintenanceTasks > 0) SyncQueueRow(if (uk) "Регламенти ТО" else "Регламенты ТО", summary.maintenanceTasks)
+        if (summary.techCards > 0) SyncQueueRow(if (uk) "Техкарти" else "Техкарты", summary.techCards)
         if (summary.auditLogs > 0) SyncQueueRow(if (uk) "Аудит" else "Аудит", summary.auditLogs)
         if (summary.total == 0) {
           Text(
@@ -616,3 +658,671 @@ private fun SyncQueueRow(label: String, count: Int, highlight: Boolean = false) 
     )
   }
 }
+
+@Composable
+fun SetupCardDialog(
+  machine: MachineEntity,
+  nowMillis: Long,
+  controllable: Boolean,
+  onStartSetup: (resetTimer: Boolean) -> Unit,
+  onSave: (programNumber: String, setupNotes: String, drawingPhotoPath: String, setupTargetMin: Int) -> Unit,
+  onDismiss: () -> Unit,
+) {
+  val s = LocalStrings.current
+  val uk = s.lang == AppLanguage.UK
+  var programNumber by remember(machine.id) { mutableStateOf(machine.programNumber) }
+  var setupNotes by remember(machine.id) { mutableStateOf(machine.setupNotes) }
+  var drawingPhotoPath by remember(machine.id) { mutableStateOf(machine.drawingPhotoPath) }
+  var setupTargetStr by remember(machine.id) { mutableStateOf(machine.setupTargetMin.toString()) }
+  var showZoomDrawing by remember { mutableStateOf(false) }
+
+  val smed = PlanningAndMaintenanceEngine.evaluateSmed(machine, nowMillis)
+  val smedColor =
+    when (smed.level) {
+      SmedLevel.EXCEEDED -> StatusAlarm
+      SmedLevel.WARNING -> StatusPaused
+      SmedLevel.NORMAL -> if (smed.isInSetup) StatusSetup else StatusRunning
+    }
+  val minUnit = if (uk) "хв" else "мин"
+
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    title = {
+      Column {
+        Text(
+          text = if (uk) "Карта наладки · ${machine.code}" else "Карта наладки · ${machine.code}",
+          style = MaterialTheme.typography.titleMedium,
+          fontWeight = FontWeight.SemiBold,
+        )
+        Text(
+          text = machine.currentOrder.ifBlank { machine.name },
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+    },
+    text = {
+      Column(
+        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        // SMED Live Timer Card
+        Surface(
+          shape = RoundedCornerShape(10.dp),
+          color = smedColor.copy(alpha = 0.12f),
+          border = BorderStroke(1.dp, smedColor.copy(alpha = 0.45f)),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(
+            modifier = Modifier.fillMaxWidth().padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(Icons.Outlined.Timer, contentDescription = null, tint = smedColor, modifier = Modifier.size(18.dp))
+                Text(
+                  text = if (uk) "Таймер SMED" else "Таймер SMED",
+                  style = MaterialTheme.typography.labelLarge,
+                  fontWeight = FontWeight.SemiBold,
+                )
+              }
+              StatusPill(
+                label =
+                  if (smed.isInSetup) smed.level.label(s.lang)
+                  else if (uk) "Очікує" else "Ожидание",
+                color = smedColor,
+                backgroundColor = smedColor.copy(alpha = 0.18f),
+                pulsing = smed.isInSetup,
+              )
+            }
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                text = FormatUtils.formatDurationHms(smed.setupMillis),
+                style = MaterialTheme.typography.titleLarge.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold),
+                color = smedColor,
+              )
+              Text(
+                text =
+                  if (uk) "Норма: ${smed.targetMin} $minUnit" +
+                    (if (smed.overrunMin > 0L) " (+${smed.overrunMin} $minUnit)" else "")
+                  else "Норма: ${smed.targetMin} $minUnit" +
+                    (if (smed.overrunMin > 0L) " (+${smed.overrunMin} $minUnit)" else ""),
+                style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily),
+                color = smedColor,
+              )
+            }
+            LinearProgressIndicator(
+              progress = { smed.fraction.coerceIn(0f, 1f) },
+              modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(99.dp)),
+              color = smedColor,
+              trackColor = MaterialTheme.colorScheme.surfaceVariant,
+              strokeCap = StrokeCap.Round,
+            )
+            if (controllable) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                if (!smed.isInSetup) {
+                  Button(
+                    onClick = { onStartSetup(false) },
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusSetup),
+                    modifier = Modifier.weight(1f).height(48.dp).testTag("setup_start_btn"),
+                    contentPadding = PaddingValues(horizontal = 8.dp),
+                  ) {
+                    Icon(Icons.Outlined.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                      text = if (smed.setupMillis > 0L) {
+                        if (uk) "Продовжити" else "Продолжить"
+                      } else {
+                        if (uk) "Почати SMED" else "Начать SMED"
+                      },
+                      maxLines = 1,
+                    )
+                  }
+                }
+                if (smed.setupMillis > 0L || smed.isInSetup) {
+                  OutlinedButton(
+                    onClick = { onStartSetup(true) },
+                    modifier = Modifier.weight(1f).height(48.dp).testTag("setup_reset_btn"),
+                    contentPadding = PaddingValues(horizontal = 8.dp),
+                  ) {
+                    Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(if (uk) "Новий замір" else "Новый замер", maxLines = 1)
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        OutlinedTextField(
+          value = programNumber,
+          onValueChange = { if (controllable) programNumber = it },
+          readOnly = !controllable,
+          label = { Text(if (uk) "Номер УП (ЧПУ-програма)" else "Номер УП (ЧПУ-программа)") },
+          placeholder = { Text("O0420 / NC-105") },
+          singleLine = true,
+          modifier = Modifier.fillMaxWidth().testTag("setup_program_input"),
+        )
+
+        OutlinedTextField(
+          value = setupTargetStr,
+          onValueChange = { if (controllable) setupTargetStr = it.filter { ch -> ch.isDigit() }.take(3) },
+          readOnly = !controllable,
+          label = { Text(if (uk) "Норматив SMED ($minUnit)" else "Норматив SMED ($minUnit)") },
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+          singleLine = true,
+          modifier = Modifier.fillMaxWidth().testTag("setup_target_input"),
+        )
+
+        OutlinedTextField(
+          value = setupNotes,
+          onValueChange = { if (controllable) setupNotes = it },
+          readOnly = !controllable,
+          label = { Text(if (uk) "Карта наладки (оснастка, G54, виліт)" else "Карта наладки (оснастка, G54, вылет)") },
+          maxLines = 4,
+          modifier = Modifier.fillMaxWidth().testTag("setup_notes_input"),
+        )
+
+        Text(
+          text = if (uk) "Креслення / ескіз наладки" else "Чертёж / эскиз наладки",
+          style = MaterialTheme.typography.labelMedium,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        val previewBmp = remember(drawingPhotoPath) { DefectPhotoStorage.loadPreviewBitmap(drawingPhotoPath, 600) }
+        if (previewBmp != null) {
+          Box(
+            modifier =
+              Modifier.fillMaxWidth()
+                .height(140.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .clickable { showZoomDrawing = true }
+                .testTag("setup_drawing_zoom_btn"),
+          ) {
+            Image(
+              bitmap = previewBmp.asImageBitmap(),
+              contentDescription = if (uk) "Креслення наладки" else "Чертёж наладки",
+              contentScale = ContentScale.Crop,
+              modifier = Modifier.fillMaxSize(),
+            )
+            Surface(
+              shape = RoundedCornerShape(8.dp),
+              color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+              modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp),
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+              ) {
+                Icon(Icons.Outlined.ZoomIn, contentDescription = null, modifier = Modifier.size(16.dp))
+                Text(if (uk) "Збільшити" else "Увеличить", style = MaterialTheme.typography.labelSmall)
+              }
+            }
+          }
+        } else if (!controllable) {
+          Text(
+            text = if (uk) "Фото креслення не прикріплене" else "Фото чертежа не прикреплено",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+
+        if (controllable) {
+          PhotoAttachmentControl(
+            photoPath = drawingPhotoPath,
+            onPhotoPathChange = { drawingPhotoPath = it },
+            testTagPrefix = "setup_drawing",
+          )
+        }
+      }
+    },
+    confirmButton = {
+      if (controllable) {
+        Button(
+          onClick = {
+            onSave(
+              programNumber.trim(),
+              setupNotes.trim(),
+              drawingPhotoPath.trim(),
+              (setupTargetStr.toIntOrNull() ?: machine.setupTargetMin).coerceIn(5, 480),
+            )
+            onDismiss()
+          },
+          modifier = Modifier.testTag("setup_save_btn"),
+        ) {
+          Text(s.save)
+        }
+      } else {
+        TextButton(onClick = onDismiss) { Text(s.close) }
+      }
+    },
+    dismissButton = {
+      if (controllable) {
+        TextButton(onClick = onDismiss) { Text(s.cancel) }
+      }
+    },
+  )
+
+  if (showZoomDrawing && drawingPhotoPath.isNotBlank()) {
+    val fullBmp = remember(drawingPhotoPath) { DefectPhotoStorage.loadPreviewBitmap(drawingPhotoPath, 1400) }
+    if (fullBmp != null) {
+      Dialog(
+        onDismissRequest = { showZoomDrawing = false },
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+      ) {
+        BackHandler { showZoomDrawing = false }
+        Box(
+          modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.94f)).padding(16.dp),
+        ) {
+          Image(
+            bitmap = fullBmp.asImageBitmap(),
+            contentDescription = if (uk) "Креслення наладки" else "Чертёж наладки",
+            contentScale = ContentScale.Fit,
+            modifier = Modifier.fillMaxSize(),
+          )
+          Surface(
+            shape = CircleShape,
+            color = Color.Black.copy(alpha = 0.65f),
+            modifier = Modifier.align(Alignment.TopEnd).padding(8.dp),
+          ) {
+            IconButton(
+              onClick = { showZoomDrawing = false },
+              modifier = Modifier.testTag("setup_zoom_close_btn"),
+            ) {
+              Icon(Icons.Outlined.Close, contentDescription = s.close, tint = Color.White)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+fun MachineMaintenanceDialog(
+  machine: MachineEntity,
+  tasks: List<EvaluatedMaintenanceTask>,
+  nowMillis: Long,
+  controllable: Boolean,
+  isAdmin: Boolean,
+  onCompleteTask: (MaintenanceTaskEntity, String) -> Unit,
+  onAddTask: (title: String, category: String, intervalHours: Double, warnBeforeHours: Double, notes: String) -> Unit,
+  onDeleteTask: (MaintenanceTaskEntity) -> Unit,
+  onDismiss: () -> Unit,
+) {
+  val s = LocalStrings.current
+  val uk = s.lang == AppLanguage.UK
+  val totalMoto = machine.totalMotoHours(nowMillis)
+  val motoUnit = if (uk) "м/г" else "м/ч"
+  val hourUnit = if (uk) "год" else "ч"
+
+  var showAddForm by remember { mutableStateOf(tasks.isEmpty() && controllable) }
+  var title by remember { mutableStateOf("") }
+  val categories = remember(s.lang) { PlanningAndMaintenanceEngine.maintenanceCategories(s.lang) }
+  var category by remember(s.lang) { mutableStateOf(categories.first()) }
+  var intervalStr by remember { mutableStateOf("250") }
+  var warnStr by remember { mutableStateOf("20") }
+  var notes by remember { mutableStateOf("") }
+
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    title = {
+      Column {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          Icon(Icons.Outlined.Build, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+          Text(
+            text = if (uk) "Регламент ТО · ${machine.code}" else "Регламент ТО · ${machine.code}",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+          )
+        }
+        Text(
+          text =
+            if (uk) "Наробіток: ${"%.1f".format(totalMoto)} $motoUnit"
+            else "Наработка: ${"%.1f".format(totalMoto)} $motoUnit",
+          style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily),
+          color = MaterialTheme.colorScheme.primary,
+        )
+      }
+    },
+    text = {
+      Column(
+        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        if (tasks.isEmpty()) {
+          Text(
+            text = if (uk) "Для цього верстата регламенти ТО ще не налаштовані." else "Для этого станка регламенты ТО ещё не настроены.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        } else {
+          tasks.forEach { ev ->
+            val stColor =
+              when (ev.status) {
+                MaintenanceStatus.OVERDUE -> StatusAlarm
+                MaintenanceStatus.DUE_SOON -> StatusPaused
+                MaintenanceStatus.OK -> StatusRunning
+              }
+            Surface(
+              shape = RoundedCornerShape(10.dp),
+              color = stColor.copy(alpha = 0.08f),
+              border = BorderStroke(1.dp, stColor.copy(alpha = 0.4f)),
+              modifier = Modifier.fillMaxWidth().testTag("maint_card_${ev.task.id}"),
+            ) {
+              Column(
+                modifier = Modifier.fillMaxWidth().padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+              ) {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                      text = ev.task.title,
+                      style = MaterialTheme.typography.titleSmall,
+                      fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                      text = ev.task.category,
+                      style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                  }
+                  Spacer(Modifier.width(6.dp))
+                  StatusPill(
+                    label = ev.status.label(s.lang),
+                    color = stColor,
+                    backgroundColor = stColor.copy(alpha = 0.16f),
+                    pulsing = ev.status == MaintenanceStatus.OVERDUE,
+                  )
+                }
+
+                LinearProgressIndicator(
+                  progress = { ev.progressFraction },
+                  modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(99.dp)),
+                  color = stColor,
+                  trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                  strokeCap = StrokeCap.Round,
+                )
+
+                val remText =
+                  if (ev.remainingHours <= 0.0) {
+                    val over = -ev.remainingHours
+                    if (uk) "Прострочено на ${"%.1f".format(over)} $hourUnit"
+                    else "Просрочено на ${"%.1f".format(over)} $hourUnit"
+                  } else {
+                    if (uk) "Залишилось ${"%.1f".format(ev.remainingHours)} $hourUnit (до ${"%.0f".format(ev.nextDueMotoHours)} $motoUnit)"
+                    else "Осталось ${"%.1f".format(ev.remainingHours)} $hourUnit (до ${"%.0f".format(ev.nextDueMotoHours)} $motoUnit)"
+                  }
+
+                Text(
+                  text = remText,
+                  style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily),
+                  color = stColor,
+                )
+
+                if (ev.task.lastDoneAt > 0L) {
+                  Text(
+                    text =
+                      if (uk) "Минуле ТО: ${FormatUtils.formatDateTime(ev.task.lastDoneAt)} (${"%.1f".format(ev.task.lastDoneMotoHours)} $motoUnit) · ${ev.task.lastDoneByName}"
+                      else "Прошлое ТО: ${FormatUtils.formatDateTime(ev.task.lastDoneAt)} (${"%.1f".format(ev.task.lastDoneMotoHours)} $motoUnit) · ${ev.task.lastDoneByName}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+
+                if (controllable || isAdmin) {
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                  ) {
+                    if (controllable) {
+                      Button(
+                        onClick = { onCompleteTask(ev.task, "") },
+                        colors = ButtonDefaults.buttonColors(containerColor = if (ev.status == MaintenanceStatus.OVERDUE) StatusAlarm else StatusRunning),
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("complete_maint_${ev.task.id}"),
+                        contentPadding = PaddingValues(horizontal = 8.dp),
+                      ) {
+                        Icon(Icons.Outlined.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (uk) "Виконати ТО" else "Выполнить ТО", maxLines = 1)
+                      }
+                    }
+                    if (isAdmin) {
+                      IconButton(
+                        onClick = { onDeleteTask(ev.task) },
+                        modifier = Modifier.testTag("delete_maint_${ev.task.id}"),
+                      ) {
+                        Icon(Icons.Outlined.DeleteOutline, contentDescription = s.delete, tint = StatusAlarm)
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        if (controllable) {
+          HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+          OutlinedButton(
+            onClick = { showAddForm = !showAddForm },
+            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("toggle_add_maint_btn"),
+          ) {
+            Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(
+              if (showAddForm) {
+                if (uk) "Сховати форму ТО" else "Скрыть форму ТО"
+              } else {
+                if (uk) "Додати регламент ТО" else "Добавить регламент ТО"
+              }
+            )
+          }
+
+          if (showAddForm) {
+            OutlinedTextField(
+              value = title,
+              onValueChange = { title = it },
+              label = { Text(if (uk) "Назва регламенту (напр. Заміна ЗОР)" else "Название регламента (напр. Замена СОЖ)") },
+              singleLine = true,
+              modifier = Modifier.fillMaxWidth().testTag("maint_title_input"),
+            )
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+              items(categories) { cat ->
+                FilterChip(
+                  selected = category == cat,
+                  onClick = { category = cat },
+                  label = { Text(cat) },
+                )
+              }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+              OutlinedTextField(
+                value = intervalStr,
+                onValueChange = { intervalStr = it.filter { ch -> ch.isDigit() || ch == '.' } },
+                label = { Text(if (uk) "Інтервал, $hourUnit" else "Интервал, $hourUnit") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                singleLine = true,
+                modifier = Modifier.weight(1f).testTag("maint_interval_input"),
+              )
+              OutlinedTextField(
+                value = warnStr,
+                onValueChange = { warnStr = it.filter { ch -> ch.isDigit() || ch == '.' } },
+                label = { Text(if (uk) "Попередити за" else "Предупр. за") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                singleLine = true,
+                modifier = Modifier.weight(1f),
+              )
+            }
+            OutlinedTextField(
+              value = notes,
+              onValueChange = { notes = it },
+              label = { Text(s.noteLabel) },
+              singleLine = true,
+              modifier = Modifier.fillMaxWidth(),
+            )
+            val intervalVal = intervalStr.toDoubleOrNull() ?: 0.0
+            Button(
+              enabled = title.isNotBlank() && intervalVal > 0.0,
+              onClick = {
+                onAddTask(
+                  title.trim(),
+                  category.trim(),
+                  intervalVal,
+                  warnStr.toDoubleOrNull() ?: 20.0,
+                  notes.trim(),
+                )
+                title = ""
+                notes = ""
+                showAddForm = false
+              },
+              modifier = Modifier.fillMaxWidth().height(48.dp).testTag("add_maint_task_btn"),
+            ) {
+              Text(if (uk) "Зберегти регламент" else "Сохранить регламент")
+            }
+          }
+        }
+      }
+    },
+    confirmButton = {
+      TextButton(onClick = onDismiss) { Text(s.close) }
+    },
+  )
+}
+
+@Composable
+internal fun QuickSosDialog(
+  machine: MachineEntity,
+  onDismiss: () -> Unit,
+  onConfirm: (category: SosCategory, message: String) -> Unit,
+) {
+  val s = LocalStrings.current
+  val uk = s.lang == AppLanguage.UK
+  var selectedCategory by remember { mutableStateOf(SosCategory.SETTER) }
+  var message by remember { mutableStateOf("") }
+
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    icon = { Icon(Icons.Outlined.ReportProblem, contentDescription = null, tint = StatusAlarm) },
+    title = {
+      Text(
+        text = "SOS · ${machine.code}",
+        fontWeight = FontWeight.Bold,
+      )
+    },
+    text = {
+      Column(
+        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        Text(
+          text = machine.name,
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        val categories =
+          listOf(
+            Triple(SosCategory.SETTER, Icons.Outlined.Engineering, StatusAlarm),
+            Triple(SosCategory.TOOL, Icons.Outlined.Build, StatusPaused),
+            Triple(SosCategory.MATERIAL, Icons.Outlined.Inventory2, MaterialTheme.colorScheme.primary),
+            Triple(SosCategory.QC, Icons.Outlined.FactCheck, StatusSetup),
+          )
+        categories.chunked(2).forEach { rowItems ->
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            rowItems.forEach { (cat, icon, accent) ->
+              val isSelected = selectedCategory == cat
+              Surface(
+                onClick = { selectedCategory = cat },
+                shape = RoundedCornerShape(12.dp),
+                color =
+                  if (isSelected) accent.copy(alpha = 0.16f)
+                  else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                border =
+                  BorderStroke(
+                    width = if (isSelected) 2.dp else 1.dp,
+                    color = if (isSelected) accent else MaterialTheme.colorScheme.outlineVariant,
+                  ),
+                modifier =
+                  Modifier.weight(1f)
+                    .heightIn(min = 60.dp)
+                    .testTag("quick_sos_cat_${cat.name.lowercase()}"),
+              ) {
+                Column(
+                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+                  horizontalAlignment = Alignment.CenterHorizontally,
+                  verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                  Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = if (isSelected) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp),
+                  )
+                  Text(
+                    text = cat.localizedLabel(s.lang),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                    color = if (isSelected) accent else MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                }
+              }
+            }
+          }
+        }
+        OutlinedTextField(
+          value = message,
+          onValueChange = { message = it },
+          label = {
+            Text(if (uk) "Коментар (необов'язково)" else "Комментарий (необязательно)")
+          },
+          singleLine = false,
+          maxLines = 3,
+          modifier = Modifier.fillMaxWidth().testTag("quick_sos_message_input"),
+        )
+      }
+    },
+    confirmButton = {
+      Button(
+        onClick = { onConfirm(selectedCategory, message.trim()) },
+        colors = ButtonDefaults.buttonColors(containerColor = StatusAlarm),
+        modifier = Modifier.heightIn(min = 48.dp).testTag("quick_sos_confirm_btn"),
+      ) {
+        Icon(Icons.Outlined.ReportProblem, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(if (uk) "Викликати SOS" else "Вызвать SOS", fontWeight = FontWeight.Bold)
+      }
+    },
+    dismissButton = {
+      TextButton(
+        onClick = onDismiss,
+        modifier = Modifier.heightIn(min = 48.dp),
+      ) { Text(s.cancel) }
+    },
+  )
+}
+

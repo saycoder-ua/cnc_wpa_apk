@@ -537,12 +537,13 @@ private fun RegistrationDialog(
           modifier = Modifier.fillMaxWidth().testTag("reg_name_input"),
         )
         Text(s.desiredRoleLabel, style = MaterialTheme.typography.labelMedium)
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-          listOf(UserRole.OPERATOR, UserRole.ACCOUNTANT, UserRole.VIEWER).forEach { r ->
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          items(UserRole.entries.filter { it != UserRole.ADMIN }) { r ->
             FilterChip(
               selected = role == r,
               onClick = { role = r },
               label = { Text(r.localizedLabel(s.lang), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+              modifier = Modifier.testTag("reg_role_${r.name.lowercase()}"),
             )
           }
         }

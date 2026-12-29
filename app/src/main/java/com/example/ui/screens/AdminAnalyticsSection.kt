@@ -71,12 +71,15 @@ import com.example.data.InventoryItemEntity
 import com.example.data.InventoryMovementEntity
 import com.example.data.LocalStrings
 import com.example.data.MachineEntity
+import com.example.data.MaintenanceTaskEntity
 import com.example.data.ShiftHandoverEntity
 import com.example.data.TimesheetEntryEntity
 import com.example.data.WorkshopConfig
 import com.example.domain.AnalyticsEngine
 import com.example.domain.FormatUtils
+import com.example.domain.MaintenanceStatus
 import com.example.domain.ParetoReasonItem
+import com.example.domain.PlanningAndMaintenanceEngine
 import com.example.domain.ToolWearEngine
 import com.example.domain.ToolWearLevel
 import com.example.ui.components.IndustrialCard
@@ -87,6 +90,7 @@ import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.StatusAlarm
 import com.example.ui.theme.StatusPaused
 import com.example.ui.theme.StatusRunning
+import com.example.ui.theme.StatusSetup
 import java.time.Instant
 import java.time.YearMonth
 import java.time.ZoneId
@@ -132,6 +136,7 @@ fun AdminAnalyticsList(
   nowMillis: Long,
   inventoryItems: List<InventoryItemEntity> = emptyList(),
   inventoryMovements: List<InventoryMovementEntity> = emptyList(),
+  maintenanceTasks: List<MaintenanceTaskEntity> = emptyList(),
   onSendToolWearTelegram: (() -> Unit)? = null,
 ) {
   val s = LocalStrings.current
@@ -139,15 +144,26 @@ fun AdminAnalyticsList(
   var scrapMode by remember { mutableStateOf(ScrapGroupMode.MACHINE) }
   var paretoRange by remember { mutableStateOf(ParetoDateRange.DAYS_30) }
   var selectedWorkshop by remember { mutableStateOf<String?>(null) }
+  var selectedOeeMachineId by remember { mutableStateOf<String?>(null) }
 
   val workshops = remember(machines) {
     machines.map { it.workshop.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
   }
 
-  val oeeList = remember(machines, downtimes, nowMillis / 10_000L) {
+  val allOeeList = remember(machines, downtimes, nowMillis / 10_000L) {
     AnalyticsEngine.computeOee(machines, downtimes, nowMillis)
   }
+  val oeeList = remember(allOeeList, selectedWorkshop) {
+    if (selectedWorkshop == null) allOeeList else allOeeList.filter { it.workshop == selectedWorkshop }
+  }
   val avgOee = if (oeeList.isEmpty()) 0.0 else oeeList.map { it.oee }.average()
+  val avgAvail = if (oeeList.isEmpty()) 0.0 else oeeList.map { it.availability }.average()
+  val avgPerf = if (oeeList.isEmpty()) 0.0 else oeeList.map { it.performance }.average()
+  val avgQual = if (oeeList.isEmpty()) 0.0 else oeeList.map { it.quality }.average()
+  val focusedOee =
+    remember(oeeList, selectedOeeMachineId) {
+      oeeList.firstOrNull { it.machineId == selectedOeeMachineId } ?: oeeList.firstOrNull()
+    }
 
   val pareto = remember(downtimes, machines, nowMillis / 10_000L, s.lang, paretoRange, selectedWorkshop) {
     AnalyticsEngine.computeDowntimePareto(
@@ -194,12 +210,54 @@ fun AdminAnalyticsList(
   val toolSoonCount = toolWearForecasts.count { it.level == ToolWearLevel.SOON }
   val toolOkCount = toolWearForecasts.count { it.level == ToolWearLevel.OK }
 
+  val filteredMachinesWs = remember(machines, selectedWorkshop) {
+    if (selectedWorkshop == null) machines else machines.filter { it.workshop == selectedWorkshop }
+  }
+  val filteredMachineIdsWs = remember(filteredMachinesWs) { filteredMachinesWs.map { it.id }.toSet() }
+  val smedSummary = remember(filteredMachinesWs, nowMillis / 10_000L) {
+    PlanningAndMaintenanceEngine.evaluateWorkshopSmed(filteredMachinesWs, nowMillis)
+  }
+  val maintEvaluated = remember(maintenanceTasks, filteredMachinesWs, nowMillis / 30_000L) {
+    PlanningAndMaintenanceEngine.evaluateAllMaintenanceTasks(
+      tasks = maintenanceTasks.filter { filteredMachineIdsWs.contains(it.machineId) },
+      machines = filteredMachinesWs,
+      nowMillis = nowMillis,
+    )
+  }
+  val maintSummary = remember(maintEvaluated) {
+    PlanningAndMaintenanceEngine.summarizeWorkshopMaintenance(maintEvaluated)
+  }
+
   LazyColumn(
     modifier = Modifier.fillMaxSize(),
     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
     verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
-    // 1. OEE Report (Workshop Average + Per Machine)
+    // 0. Global Workshop Filter for Analytics
+    if (workshops.size > 1) {
+      item {
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          item {
+            FilterChip(
+              selected = selectedWorkshop == null,
+              onClick = { selectedWorkshop = null },
+              label = { Text(if (uk) "Усі цехи" else "Все цеха") },
+              modifier = Modifier.testTag("analytics_workshop_all"),
+            )
+          }
+          items(workshops) { ws ->
+            FilterChip(
+              selected = selectedWorkshop == ws,
+              onClick = { selectedWorkshop = ws },
+              label = { Text(ws) },
+              modifier = Modifier.testTag("analytics_workshop_${ws.replace(" ", "_")}"),
+            )
+          }
+        }
+      }
+    }
+
+    // 1. OEE Report & Visual Charts (Workshop Gauge + Per-Machine Column Chart + A/P/Q Detail)
     item {
       IndustrialCard {
         Row(
@@ -211,46 +269,159 @@ fun AdminAnalyticsList(
             title = if (uk) "OEE верстатів і цеху" else "OEE станков и цеха",
             subtitle = if (uk) "Доступність × Продуктивність × Якість" else "Доступность × Производительность × Качество",
           )
-          val oeeColor = oeeAccentColor(avgOee)
-          MonoValue(
-            text = "${(avgOee * 100).toInt()}%",
-            color = oeeColor,
-            fontSizeSp = 22,
-            fontWeight = FontWeight.Bold,
+          StatusPill(
+            label = "${if (uk) "Ціль" else "Цель"} 85%",
+            color = MaterialTheme.colorScheme.primary,
+            backgroundColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
           )
         }
-        Spacer(Modifier.height(10.dp))
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-          oeeList.forEach { item ->
-            val color = oeeAccentColor(item.oee)
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-              Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-              ) {
-                Text(
-                  text = "${item.machineCode} · ${item.machineName}",
-                  style = MaterialTheme.typography.bodyMedium,
-                  fontWeight = FontWeight.SemiBold,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis,
-                  modifier = Modifier.weight(1f),
-                )
-                MonoValue(text = "${(item.oee * 100).toInt()}%", color = color, fontSizeSp = 14, fontWeight = FontWeight.Bold)
-              }
-              LinearProgressIndicator(
-                progress = { item.oee.toFloat().coerceIn(0f, 1f) },
-                modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(99.dp)),
-                color = color,
-                trackColor = MaterialTheme.colorScheme.surfaceVariant,
-                strokeCap = StrokeCap.Round,
+        Spacer(Modifier.height(12.dp))
+
+        // Workshop OEE Radial Gauge + Average A/P/Q Bars
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+          val avgColor = oeeAccentColor(avgOee)
+          Box(modifier = Modifier.size(104.dp).testTag("oee_workshop_gauge"), contentAlignment = Alignment.Center) {
+            val track = MaterialTheme.colorScheme.surfaceVariant
+            Canvas(modifier = Modifier.fillMaxSize()) {
+              drawArc(
+                color = track,
+                startAngle = 135f,
+                sweepAngle = 270f,
+                useCenter = false,
+                style = Stroke(width = 11.dp.toPx(), cap = StrokeCap.Round),
               )
-              Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(
-                  text = "A ${(item.availability * 100).toInt()}% · P ${(item.performance * 100).toInt()}% · Q ${(item.quality * 100).toInt()}%",
-                  style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
-                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+              drawArc(
+                color = avgColor,
+                startAngle = 135f,
+                sweepAngle = 270f * avgOee.toFloat().coerceIn(0f, 1f),
+                useCenter = false,
+                style = Stroke(width = 11.dp.toPx(), cap = StrokeCap.Round),
+              )
+            }
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+              MonoValue(
+                text = "${(avgOee * 100).toInt()}%",
+                color = avgColor,
+                fontSizeSp = 22,
+                fontWeight = FontWeight.Bold,
+              )
+              Text(
+                text = "OEE",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
+
+          Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            OeeFactorBarRow(
+              label = if (uk) "Доступність (A)" else "Доступность (A)",
+              fraction = avgAvail,
+              color = MaterialTheme.colorScheme.primary,
+            )
+            OeeFactorBarRow(
+              label = if (uk) "Продуктив. (P)" else "Производит. (P)",
+              fraction = avgPerf,
+              color = Color(0xFF06B6D4),
+            )
+            OeeFactorBarRow(
+              label = if (uk) "Якість (Q)" else "Качество (Q)",
+              fraction = avgQual,
+              color = StatusRunning,
+            )
+          }
+        }
+
+        if (oeeList.isNotEmpty()) {
+          Spacer(Modifier.height(14.dp))
+          HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+          Spacer(Modifier.height(12.dp))
+
+          // Vertical Per-Machine OEE Column Chart
+          Text(
+            text = if (uk) "Графік OEE по кожному верстату" else "График OEE по каждому станку",
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Bold,
+          )
+          Spacer(Modifier.height(8.dp))
+          OeeMachinesBarChart(
+            items = oeeList,
+            selectedMachineId = focusedOee?.machineId,
+          )
+          Spacer(Modifier.height(8.dp))
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            ChartLegendSwatch(color = StatusRunning, label = "≥75%")
+            ChartLegendSwatch(color = StatusPaused, label = "50–74%")
+            ChartLegendSwatch(color = StatusAlarm, label = "<50%")
+            ChartLegendSwatch(color = MaterialTheme.colorScheme.primary, label = "85%", isDashed = true)
+          }
+
+          Spacer(Modifier.height(12.dp))
+
+          // Interactive Machine Selector Chips
+          LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(oeeList, key = { it.machineId }) { item ->
+              FilterChip(
+                selected = focusedOee?.machineId == item.machineId,
+                onClick = { selectedOeeMachineId = item.machineId },
+                label = { Text("${item.machineCode} · ${(item.oee * 100).toInt()}%") },
+                modifier = Modifier.testTag("oee_select_${item.machineId}"),
+              )
+            }
+          }
+
+          focusedOee?.let { sel ->
+            Spacer(Modifier.height(8.dp))
+            Surface(
+              shape = RoundedCornerShape(12.dp),
+              color = MaterialTheme.colorScheme.surfaceContainerLow,
+            ) {
+              Column(
+                modifier = Modifier.fillMaxWidth().padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Text(
+                    text = "${sel.machineCode} · ${sel.machineName}${if (sel.workshop.isNotBlank()) " (${sel.workshop})" else ""}",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                  )
+                  MonoValue(
+                    text = "${(sel.oee * 100).toInt()}%",
+                    color = oeeAccentColor(sel.oee),
+                    fontSizeSp = 16,
+                    fontWeight = FontWeight.Bold,
+                  )
+                }
+                OeeFactorBarRow(
+                  label = "A · ${if (uk) "Доступність" else "Доступность"}",
+                  fraction = sel.availability,
+                  color = MaterialTheme.colorScheme.primary,
+                )
+                OeeFactorBarRow(
+                  label = "P · ${if (uk) "Продуктивність" else "Производительность"}",
+                  fraction = sel.performance,
+                  color = Color(0xFF06B6D4),
+                )
+                OeeFactorBarRow(
+                  label = "Q · ${if (uk) "Якість" else "Качество"}",
+                  fraction = sel.quality,
+                  color = StatusRunning,
                 )
               }
             }
@@ -287,33 +458,6 @@ fun AdminAnalyticsList(
               onClick = { paretoRange = range },
               label = { Text(range.label(s.lang)) },
               modifier = Modifier.testTag("pareto_date_${range.name.lowercase()}"),
-            )
-          }
-        }
-
-        // Workshop Filter Chips
-        Spacer(Modifier.height(6.dp))
-        Text(
-          text = if (uk) "Цех:" else "Цех:",
-          style = MaterialTheme.typography.labelSmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Spacer(Modifier.height(4.dp))
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-          item {
-            FilterChip(
-              selected = selectedWorkshop == null,
-              onClick = { selectedWorkshop = null },
-              label = { Text(if (uk) "Усі цехи" else "Все цеха") },
-              modifier = Modifier.testTag("pareto_workshop_all"),
-            )
-          }
-          items(workshops) { ws ->
-            FilterChip(
-              selected = selectedWorkshop == ws,
-              onClick = { selectedWorkshop = ws },
-              label = { Text(ws) },
-              modifier = Modifier.testTag("pareto_workshop_${ws.replace(" ", "_")}"),
             )
           }
         }
@@ -722,6 +866,83 @@ fun AdminAnalyticsList(
       }
     }
 
+    // 6. Preventive Maintenance (Moto-Hours) & SMED Setup Report
+    item {
+      IndustrialCard(modifier = Modifier.testTag("analytics_maint_smed_card")) {
+        SectionHeader(
+          title = if (uk) "Регламентне ТО та наладки SMED" else "Регламентное ТО и наладки SMED",
+          subtitle =
+            if (uk) "Середній час наладки: ${"%.1f".format(smedSummary.avgSetupMin)} хв · Прострочено ТО: ${maintSummary.overdueCount}"
+            else "Среднее время наладки: ${"%.1f".format(smedSummary.avgSetupMin)} мин · Просрочено ТО: ${maintSummary.overdueCount}",
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          ToolWearKpiBadge(
+            label = if (uk) "Простр. ТО" else "Проср. ТО",
+            count = maintSummary.overdueCount,
+            color = if (maintSummary.overdueCount > 0) StatusAlarm else StatusRunning,
+            modifier = Modifier.weight(1f),
+          )
+          ToolWearKpiBadge(
+            label = if (uk) "Скоро ТО" else "Скоро ТО",
+            count = maintSummary.dueSoonCount,
+            color = if (maintSummary.dueSoonCount > 0) StatusPaused else StatusRunning,
+            modifier = Modifier.weight(1f),
+          )
+          ToolWearKpiBadge(
+            label = if (uk) "SMED перевищ." else "SMED превыш.",
+            count = smedSummary.exceededCount,
+            color = if (smedSummary.exceededCount > 0) StatusAlarm else StatusSetup,
+            modifier = Modifier.weight(1f),
+          )
+        }
+        if (maintEvaluated.isNotEmpty()) {
+          Spacer(Modifier.height(10.dp))
+          val hourUnit = if (uk) "год" else "ч"
+          val motoUnit = if (uk) "м/г" else "м/ч"
+          Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            maintEvaluated.take(6).forEach { ev ->
+              val col =
+                when (ev.status) {
+                  MaintenanceStatus.OVERDUE -> StatusAlarm
+                  MaintenanceStatus.DUE_SOON -> StatusPaused
+                  MaintenanceStatus.OK -> StatusRunning
+                }
+              Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Text(
+                    text = "${ev.task.machineCode} · ${ev.task.title}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                  )
+                  Spacer(Modifier.width(8.dp))
+                  Text(
+                    text = "${"%.0f".format(ev.currentMotoHours)}/${"%.0f".format(ev.nextDueMotoHours)} $motoUnit",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold),
+                    color = col,
+                  )
+                }
+                LinearProgressIndicator(
+                  progress = { ev.progressFraction },
+                  modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(99.dp)),
+                  color = col,
+                  trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                  strokeCap = StrokeCap.Round,
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+
     item { Spacer(Modifier.height(16.dp)) }
   }
 }
@@ -1097,6 +1318,142 @@ private fun HorizontalPercentBar(fraction: Float, color: Color) {
       val w = size.width * fraction.coerceIn(0f, 1f)
       if (w > 2f) {
         drawRoundRect(color = color, topLeft = Offset.Zero, size = Size(w, size.height), cornerRadius = r)
+      }
+    }
+  }
+}
+
+@Composable
+private fun OeeFactorBarRow(
+  label: String,
+  fraction: Double,
+  color: Color,
+) {
+  Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+      Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+      Text(
+        text = "${(fraction * 100).toInt()}%",
+        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold),
+        color = color,
+      )
+    }
+    HorizontalPercentBar(fraction = fraction.toFloat().coerceIn(0f, 1f), color = color)
+  }
+}
+
+@Composable
+private fun OeeMachinesBarChart(
+  items: List<com.example.domain.MachineOee>,
+  selectedMachineId: String?,
+) {
+  val primaryColor = MaterialTheme.colorScheme.primary
+  val gridColor = MaterialTheme.colorScheme.outlineVariant
+  val labelColor = MaterialTheme.colorScheme.onSurfaceVariant
+  val trackColor = MaterialTheme.colorScheme.surfaceVariant
+
+  Column(modifier = Modifier.fillMaxWidth().testTag("oee_machines_bar_chart")) {
+    Row(
+      modifier = Modifier.fillMaxWidth().height(150.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Column(
+        modifier = Modifier.width(34.dp).fillMaxHeight(),
+        verticalArrangement = Arrangement.SpaceBetween,
+        horizontalAlignment = Alignment.End,
+      ) {
+        Text("100%", fontSize = 9.sp, fontFamily = MonoFontFamily, color = labelColor)
+        Text("50%", fontSize = 9.sp, fontFamily = MonoFontFamily, color = labelColor)
+        Text("0%", fontSize = 9.sp, fontFamily = MonoFontFamily, color = labelColor)
+      }
+      Spacer(Modifier.width(6.dp))
+      Canvas(modifier = Modifier.weight(1f).fillMaxHeight()) {
+        val w = size.width
+        val h = size.height
+        val topPad = 6.dp.toPx()
+        val bottomPad = 4.dp.toPx()
+        val plotH = (h - topPad - bottomPad).coerceAtLeast(1f)
+
+        listOf(0f, 0.25f, 0.5f, 0.75f, 1f).forEach { frac ->
+          val y = topPad + plotH * (1f - frac)
+          drawLine(
+            color = gridColor.copy(alpha = 0.55f),
+            start = Offset(0f, y),
+            end = Offset(w, y),
+            strokeWidth = 1.dp.toPx(),
+          )
+        }
+
+        // 85% World-Class OEE benchmark line
+        val y85 = topPad + plotH * 0.15f
+        drawLine(
+          color = primaryColor.copy(alpha = 0.8f),
+          start = Offset(0f, y85),
+          end = Offset(w, y85),
+          strokeWidth = 1.5.dp.toPx(),
+          pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f),
+        )
+
+        if (items.isEmpty()) return@Canvas
+        val slotW = w / items.size.toFloat()
+        val barW = (slotW * 0.56f).coerceIn(8.dp.toPx(), 34.dp.toPx())
+        val cornerR = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+
+        items.forEachIndexed { idx, item ->
+          val cx = slotW * idx + slotW / 2f
+          val barLeft = cx - barW / 2f
+          // Background column track
+          drawRoundRect(
+            color = trackColor.copy(alpha = 0.4f),
+            topLeft = Offset(barLeft, topPad),
+            size = Size(barW, plotH),
+            cornerRadius = cornerR,
+          )
+          val frac = item.oee.toFloat().coerceIn(0f, 1f)
+          val barH = if (frac > 0f) (plotH * frac).coerceAtLeast(4.dp.toPx()) else 2.dp.toPx()
+          val barTop = topPad + plotH - barH
+          val barCol = oeeAccentColor(item.oee)
+          drawRoundRect(
+            color = barCol,
+            topLeft = Offset(barLeft, barTop),
+            size = Size(barW, barH),
+            cornerRadius = cornerR,
+          )
+          if (item.machineId == selectedMachineId) {
+            drawRoundRect(
+              color = primaryColor,
+              topLeft = Offset(barLeft - 1.5.dp.toPx(), barTop - 1.5.dp.toPx()),
+              size = Size(barW + 3.dp.toPx(), barH + 3.dp.toPx()),
+              cornerRadius = cornerR,
+              style = Stroke(width = 1.8.dp.toPx()),
+            )
+          }
+        }
+      }
+    }
+    Spacer(Modifier.height(4.dp))
+    Row(modifier = Modifier.fillMaxWidth().padding(start = 40.dp)) {
+      items.forEach { item ->
+        val isSel = item.machineId == selectedMachineId
+        Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+          Text(
+            text = "${(item.oee * 100).toInt()}%",
+            fontSize = 9.sp,
+            fontFamily = MonoFontFamily,
+            fontWeight = FontWeight.Bold,
+            color = oeeAccentColor(item.oee),
+            maxLines = 1,
+          )
+          Text(
+            text = item.machineCode,
+            fontSize = 9.sp,
+            fontFamily = MonoFontFamily,
+            fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal,
+            color = if (isSel) primaryColor else labelColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
       }
     }
   }
