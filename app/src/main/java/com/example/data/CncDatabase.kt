@@ -364,8 +364,134 @@ object WorkshopSeeder {
         updates += candidate
       }
     }
-    if (updates.isNotEmpty()) {
-      db.employeeDao().upsertAll(updates)
+    val previewMerged =
+      existing.map { e -> updates.firstOrNull { it.id == e.id } ?: e } +
+        updates.filter { u -> existing.none { it.id == u.id } }
+    val balancedExtras =
+      com.example.domain.ShiftScheduleHelper.computeBalancedBrigadeAssignments(
+        employees = previewMerged,
+        forceRebalance = false,
+        nowMillis = now,
+      )
+    val updatesById = (updates + balancedExtras).associateBy { it.id }.values.toList()
+    if (updatesById.isNotEmpty()) {
+      db.employeeDao().upsertAll(updatesById)
+    }
+  }
+
+  /**
+   * One-time migration for pre-seeded milling machines (m-04, m-05) that previously had
+   * barStockEnabled = false and zero dimensions so every seeded machine has a working bar/strip scale.
+   */
+  suspend fun ensureMillingBarDefaults(db: CncDatabase) {
+    val now = System.currentTimeMillis()
+    val machines = db.machineDao().getAll()
+    val patches =
+      machines.mapNotNull { m ->
+        val untouchedZero = !m.barStockEnabled && m.barLengthMm == 0.0 && m.partLengthMm == 0.0 && m.barTotalCount == 0
+        if (!untouchedZero) return@mapNotNull null
+        when (m.id) {
+          "m-04" ->
+            m.copy(
+              barStockEnabled = true,
+              barLengthMm = 2000.0,
+              partLengthMm = 140.0,
+              cutoffMm = 4.0,
+              barRemainingMm = 1180.0,
+              barTotalCount = 2,
+              updatedAt = now,
+            )
+          "m-05" ->
+            m.copy(
+              barStockEnabled = true,
+              barLengthMm = 1500.0,
+              partLengthMm = 85.0,
+              cutoffMm = 3.0,
+              barRemainingMm = 1420.0,
+              barTotalCount = 1,
+              updatedAt = now,
+            )
+          else -> null
+        }
+      }
+    if (patches.isNotEmpty()) {
+      db.machineDao().upsertAll(patches)
+    }
+  }
+
+  /**
+   * Builds cycle-accurate timesheet entries for the current month up to today
+   * across Brigades 1..4 (Д12 / Н12 / Отс / Вых) and Shift 5 (5/2).
+   */
+  private fun buildCycleTimesheetsForEmployees(
+    employees: List<EmployeeEntity>,
+    deviceId: String,
+    now: Long,
+    skipEmployeeIds: Set<String> = emptySet(),
+  ): List<TimesheetEntryEntity> {
+    val today = LocalDate.now()
+    val fmt = DateTimeFormatter.ISO_LOCAL_DATE
+    val result = mutableListOf<TimesheetEntryEntity>()
+    val maxDay = today.dayOfMonth.coerceAtLeast(1)
+    for (emp in employees) {
+      if (!emp.isActive || emp.id in skipEmployeeIds) continue
+      val brigade = com.example.domain.ShiftBrigade.fromCode(emp.shiftType)
+      for (day in 1..maxDay) {
+        val date = today.withDayOfMonth(day)
+        val dateIso = date.format(fmt)
+        val phase = com.example.domain.ShiftScheduleHelper.resolveBrigadePhase(brigade, date)
+        if (!phase.isWorking) continue
+        val isOffice = phase == com.example.domain.BrigadeDayPhase.OFFICE_5_2
+        val isNight = phase == com.example.domain.BrigadeDayPhase.NIGHT
+        val planned = if (isOffice) 8.0 else 11.5
+        val hasOvertime = !isOffice && (day + brigade.brigadeNumber) % 6 == 0 && emp.roleEnum != UserRole.QC_INSPECTOR
+        val overtime = if (hasOvertime) 1.5 else 0.0
+        val bonus = if (!isOffice && day == 10 && emp.roleEnum == UserRole.OPERATOR) 1200.0 else 0.0
+        result +=
+          TimesheetEntryEntity(
+            id = "${emp.id}_$dateIso",
+            employeeId = emp.id,
+            dateIso = dateIso,
+            shiftTemplateId =
+              when {
+                isOffice -> "shift-5-2"
+                isNight -> "shift-12-night"
+                else -> "shift-12-day"
+              },
+            shiftLabel = phase.shortCode,
+            plannedHours = planned,
+            actualHours = planned + overtime,
+            overtimeHours = overtime,
+            nightHours = if (isNight) 8.0 else 0.0,
+            bonusAmount = bonus,
+            updatedAt = now,
+            updatedByDeviceId = deviceId,
+          )
+      }
+    }
+    return result
+  }
+
+  /**
+   * One-time backfill for existing databases that previously only had seeded timesheets
+   * for op1/op2/admin/accountant, ensuring all 4 brigades' operators and setters show
+   * accurate payroll analytics and schedule entries.
+   */
+  suspend fun ensureFourBrigadeTimesheetsSeeded(db: CncDatabase, deviceId: String) {
+    val employees = db.employeeDao().getAll()
+    if (employees.isEmpty()) return
+    val monthPrefix = LocalDate.now().format(DateTimeFormatter.ofPattern("yyyy-MM"))
+    val existingMonth = db.timesheetDao().getAll().filter { it.dateIso.startsWith(monthPrefix) }
+    val alreadyHasEntries = existingMonth.map { it.employeeId }.toSet()
+    val missingEntries =
+      buildCycleTimesheetsForEmployees(
+        employees = employees,
+        deviceId = deviceId,
+        now = System.currentTimeMillis(),
+        skipEmployeeIds = alreadyHasEntries,
+      )
+    if (missingEntries.isNotEmpty()) {
+      db.timesheetDao().upsertAll(missingEntries)
     }
   }
 
@@ -533,12 +659,12 @@ object WorkshopSeeder {
           seriesStartMillis = now - 13_500_000L,
           elapsedRunMillis = 12_100_000L,
           lastTickMillis = now,
-          barStockEnabled = false,
-          barLengthMm = 0.0,
-          partLengthMm = 0.0,
-          cutoffMm = 0.0,
-          barRemainingMm = 0.0,
-          barTotalCount = 0,
+          barStockEnabled = true,
+          barLengthMm = 2000.0,
+          partLengthMm = 140.0,
+          cutoffMm = 4.0,
+          barRemainingMm = 1180.0,
+          barTotalCount = 2,
           autoPauseOnLowBar = false,
           programNumber = "O0740_KORPUS.NC",
           setupNotes = "Тиски Lang #1-#2, привязка щупом Renishaw по центру заготовки (G54).",
@@ -565,7 +691,13 @@ object WorkshopSeeder {
           elapsedRunMillis = 0L,
           lastTickMillis = 0L,
           currentDowntimeReasonCode = 1,
-          barStockEnabled = false,
+          barStockEnabled = true,
+          barLengthMm = 1500.0,
+          partLengthMm = 85.0,
+          cutoffMm = 3.0,
+          barRemainingMm = 1420.0,
+          barTotalCount = 1,
+          autoPauseOnLowBar = false,
           programNumber = "O2051_BRACKET.NC",
           setupNotes = "Нулевая точка G55 левый передний угол плиты, фреза Ø10 AlTiN T03 + сверло Ø6.8 T06.",
           setupTargetMin = 25,
@@ -831,76 +963,8 @@ object WorkshopSeeder {
         ),
       )
 
-    // Seed sample timesheet entries for current month up to today
-    val today = LocalDate.now()
-    val fmt = DateTimeFormatter.ISO_LOCAL_DATE
-    val timesheets = mutableListOf<TimesheetEntryEntity>()
-    for (day in 1..today.dayOfMonth.coerceAtMost(27)) {
-      val date = today.withDayOfMonth(day)
-      val dow = date.dayOfWeek.value // 1..7
-      val dateIso = date.format(fmt)
-
-      // Admin & Accountant on 5/2
-      if (dow <= 5) {
-        timesheets +=
-          TimesheetEntryEntity(
-            id = "${adminId}_$dateIso",
-            employeeId = adminId,
-            dateIso = dateIso,
-            shiftTemplateId = "shift-5-2",
-            shiftLabel = "5/2",
-            plannedHours = 8.0,
-            actualHours = 8.0,
-            updatedAt = now,
-            updatedByDeviceId = deviceId,
-          )
-        timesheets +=
-          TimesheetEntryEntity(
-            id = "${accId}_$dateIso",
-            employeeId = accId,
-            dateIso = dateIso,
-            shiftTemplateId = "shift-5-2",
-            shiftLabel = "5/2",
-            plannedHours = 8.0,
-            actualHours = 8.0,
-            updatedAt = now,
-            updatedByDeviceId = deviceId,
-          )
-      }
-      // Operators on 2/2 12h rotating
-      val mod = (day - 1) % 4
-      if (mod == 0 || mod == 1) {
-        val isNight = ((day - 1) / 4) % 2 == 1
-        timesheets +=
-          TimesheetEntryEntity(
-            id = "${op1Id}_$dateIso",
-            employeeId = op1Id,
-            dateIso = dateIso,
-            shiftTemplateId = if (isNight) "shift-12-night" else "shift-12-day",
-            shiftLabel = if (isNight) "Н12" else "Д12",
-            plannedHours = 11.5,
-            actualHours = if (day % 5 == 0) 13.0 else 11.5,
-            overtimeHours = if (day % 5 == 0) 1.5 else 0.0,
-            nightHours = if (isNight) 8.0 else 0.0,
-            bonusAmount = if (day == 10) 1500.0 else 0.0,
-            updatedAt = now,
-            updatedByDeviceId = deviceId,
-          )
-      } else {
-        timesheets +=
-          TimesheetEntryEntity(
-            id = "${op2Id}_$dateIso",
-            employeeId = op2Id,
-            dateIso = dateIso,
-            shiftTemplateId = "shift-12-day",
-            shiftLabel = "Д12",
-            plannedHours = 11.5,
-            actualHours = 11.5,
-            updatedAt = now,
-            updatedByDeviceId = deviceId,
-          )
-      }
-    }
+    // Seed sample timesheet entries for current month up to today across all 4 rotating brigades + 5/2
+    val timesheets = buildCycleTimesheetsForEmployees(employees, deviceId, now)
 
     val initialAudit =
       listOf(

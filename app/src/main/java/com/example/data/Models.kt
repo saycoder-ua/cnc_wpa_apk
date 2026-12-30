@@ -311,6 +311,9 @@ data class WorkshopConfig(
   val localServerPort: Int = 8080,
   val localServerKey: String = "",
   val tgBotPollingEnabled: Boolean = true,
+  val tgDailyDigestEnabled: Boolean = true,
+  val tgDailyDigestHour: Int = 20,
+  val lastDailyDigestDateIso: String = "",
 )
 
 /**

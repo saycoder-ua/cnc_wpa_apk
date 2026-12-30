@@ -175,6 +175,7 @@ fun MachinesScreen(
   onPauseWithReason: (MachineEntity, Int, String, Boolean) -> Unit,
   onAdjustQty: (MachineEntity, Int) -> Unit,
   onReloadBar: (MachineEntity, Double, String?) -> Unit,
+  onQuickEnableBar: (MachineEntity) -> Unit = {},
   onToggleAutoPauseBar: (MachineEntity, Boolean) -> Unit,
   onReportDefect: (
     machine: MachineEntity,
@@ -389,6 +390,7 @@ fun MachinesScreen(
             onDeleteClick = { deleteTarget = m },
             onAdjustQty = { delta -> onAdjustQty(m, delta) },
             onReloadBar = { barReloadTarget = m },
+            onQuickEnableBar = { onQuickEnableBar(m) },
             onToggleAutoPause = { enabled -> onToggleAutoPauseBar(m, enabled) },
           )
         }
@@ -558,12 +560,14 @@ fun MachinesScreen(
       },
       text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          val liveRemMm = target.liveBarRemainingMm(nowMillis)
+          val liveRemParts = target.liveBarPartsRemaining(nowMillis)
           Text(
             if (uk) {
-              "Поточний залишок: ${"%.0f".format(target.barRemainingMm)} мм (${target.barPartsRemaining} ${s.pcs}).\n" +
+              "Поточний залишок: ${"%.0f".format(liveRemMm)} мм ($liveRemParts ${s.pcs}).\n" +
                 "Завантажити новий пруток #${target.barTotalCount + 1} довжиною ${"%.0f".format(target.barLengthMm)} мм?"
             } else {
-              "Текущий остаток: ${"%.0f".format(target.barRemainingMm)} мм (${target.barPartsRemaining} ${s.pcs}).\n" +
+              "Текущий остаток: ${"%.0f".format(liveRemMm)} мм ($liveRemParts ${s.pcs}).\n" +
                 "Загрузить новый пруток #${target.barTotalCount + 1} длиной ${"%.0f".format(target.barLengthMm)} мм?"
             }
           )
@@ -741,6 +745,7 @@ private fun MachineDetailCard(
   onDeleteClick: () -> Unit,
   onAdjustQty: (Int) -> Unit,
   onReloadBar: () -> Unit,
+  onQuickEnableBar: () -> Unit,
   onToggleAutoPause: (Boolean) -> Unit,
 ) {
   val s = LocalStrings.current
@@ -749,6 +754,9 @@ private fun MachineDetailCard(
   val statusBg = machineStatusBg(machine.statusEnum)
   val elapsed = machine.currentElapsedRunMillis(nowMillis)
   val nextStop = remember(machine, nowMillis / 1000L) { PlanningAndMaintenanceEngine.computeNextStop(machine, nowMillis) }
+  val liveBarMm = remember(machine, nowMillis / 1000L) { machine.liveBarRemainingMm(nowMillis) }
+  val liveBarParts = remember(machine, nowMillis / 1000L) { machine.liveBarPartsRemaining(nowMillis) }
+  val liveBarSec = remember(machine, nowMillis / 1000L) { machine.liveBarRemainingSec(nowMillis) }
   val queuedOrdersCount = machineOrders.count { it.status == "QUEUED" }
   val etaSummary = remember(machine, machineOrders, nowMillis / 15_000L) {
     PlanningAndMaintenanceEngine.computeOrderEta(machine, machineOrders, nowMillis)
@@ -898,33 +906,84 @@ private fun MachineDetailCard(
 
     Spacer(Modifier.height(8.dp))
 
-    // 2.5 Always-visible Bar Stock Consumption Gauge + Quick Bar Replacement Button
-    if (machine.barStockEnabled) {
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    // 2.5 Always-visible Bar / Workpiece Stock Consumption Gauge + Quick Bar Replacement / Enable Button
+    if (machine.barStockEnabled && machine.barLengthMm > 0.0) {
+      Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.38f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+        modifier = Modifier.fillMaxWidth().testTag("bar_gauge_box_${machine.id}"),
       ) {
-        BarStockGauge(
-          remainingMm = machine.barRemainingMm,
-          totalMm = machine.barLengthMm,
-          partsLeft = machine.barPartsRemaining,
-          modifier = Modifier.weight(1f),
-        )
-        if (controllable) {
-          OutlinedButton(
-            onClick = onReloadBar,
-            shape = RoundedCornerShape(10.dp),
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-            modifier = Modifier.heightIn(min = 48.dp).testTag("reload_bar_btn_${machine.id}"),
-          ) {
-            Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(4.dp))
-            Text(
-              text = "${s.barReloadPrefix}${machine.barTotalCount + 1}",
-              style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-              maxLines = 1,
-            )
+        Row(
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          BarStockGauge(
+            remainingMm = liveBarMm,
+            totalMm = machine.barLengthMm,
+            partsLeft = liveBarParts,
+            partLengthMm = machine.partLengthMm,
+            cutoffMm = machine.cutoffMm,
+            remainingSec = liveBarSec,
+            isRunning = machine.statusEnum == MachineStatus.RUNNING,
+            barNumber = machine.barTotalCount.coerceAtLeast(1),
+            lang = s.lang,
+            modifier = Modifier.weight(1f),
+          )
+          if (controllable) {
+            OutlinedButton(
+              onClick = onReloadBar,
+              shape = RoundedCornerShape(10.dp),
+              contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+              modifier = Modifier.heightIn(min = 48.dp).testTag("reload_bar_btn_${machine.id}"),
+            ) {
+              Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(Modifier.width(4.dp))
+              Text(
+                text = "${s.barReloadPrefix}${machine.barTotalCount + 1}",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                maxLines = 1,
+              )
+            }
+          }
+        }
+      }
+      Spacer(Modifier.height(8.dp))
+    } else {
+      Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.25f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
+        modifier = Modifier.fillMaxWidth().testTag("bar_disabled_box_${machine.id}"),
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          Text(
+            text =
+              if (uk) "Шкала прутка / заготовки вимкнена"
+              else "Шкала прутка / заготовки выключена",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f),
+          )
+          if (controllable) {
+            Spacer(Modifier.width(8.dp))
+            OutlinedButton(
+              onClick = onQuickEnableBar,
+              shape = RoundedCornerShape(10.dp),
+              contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+              modifier = Modifier.heightIn(min = 48.dp).testTag("enable_bar_btn_${machine.id}"),
+            ) {
+              Text(
+                text = if (uk) "Увімкнути" else "Включить",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                maxLines = 1,
+              )
+            }
           }
         }
       }
@@ -977,7 +1036,7 @@ private fun MachineDetailCard(
         if (overdueMaintCount > 0) add(if (uk) "ТО!" else "ТО!")
         if (machine.statusEnum == MachineStatus.SETUP) add("SMED")
         if (machine.statusEnum != MachineStatus.RUNNING && controllable) add(if (uk) "Пуск" else "Пуск")
-        if (machine.barStockEnabled && machine.barPartsRemaining <= 8) add(if (uk) "Пруток" else "Пруток")
+        if (machine.barStockEnabled && liveBarParts <= 8) add(if (uk) "Пруток" else "Пруток")
       }
     Row(
       modifier =
@@ -1702,13 +1761,15 @@ private fun EditMachineDialog(
   var cycleMin by remember { mutableStateOf(initCycleMin.toString()) }
   var cycleSec by remember { mutableStateOf(initCycleSec.toString()) }
   var barEnabled by remember { mutableStateOf(initial.barStockEnabled) }
-  var barLen by remember { mutableStateOf(initial.barLengthMm.toInt().toString()) }
+  var autoPauseOnLowBar by remember { mutableStateOf(initial.autoPauseOnLowBar) }
+  var barLen by remember { mutableStateOf((if (initial.barLengthMm > 0.0) initial.barLengthMm else 3000.0).toInt().toString()) }
   var barRemaining by remember {
-    mutableStateOf(if (isNew) initial.barLengthMm.toInt().toString() else initial.barRemainingMm.toInt().toString())
+    val defaultRem = if (isNew || initial.barRemainingMm <= 0.0) (if (initial.barLengthMm > 0.0) initial.barLengthMm else 3000.0) else initial.barRemainingMm
+    mutableStateOf(defaultRem.toInt().toString())
   }
   var barMaterialItemId by remember { mutableStateOf(initial.barMaterialItemId) }
-  var partLen by remember { mutableStateOf(initial.partLengthMm.toString()) }
-  var cutoff by remember { mutableStateOf(initial.cutoffMm.toString()) }
+  var partLen by remember { mutableStateOf((if (initial.partLengthMm > 0.0) initial.partLengthMm else 45.0).toString()) }
+  var cutoff by remember { mutableStateOf((if (initial.cutoffMm > 0.0) initial.cutoffMm else 3.0).toString()) }
   var opId by remember { mutableStateOf(initial.assignedOperatorId) }
   var baseMotoStr by remember { mutableStateOf(initial.baseMotoHours.toInt().toString()) }
   var smedTargetStr by remember { mutableStateOf(initial.setupTargetMin.toString()) }
@@ -1805,10 +1866,29 @@ private fun EditMachineDialog(
           horizontalArrangement = Arrangement.SpaceBetween,
           verticalAlignment = Alignment.CenterVertically,
         ) {
-          Text(s.autoPauseBar, style = MaterialTheme.typography.bodyMedium)
-          Switch(checked = barEnabled, onCheckedChange = { barEnabled = it })
+          Text(
+            text = if (uk) "Шкала витрати прутка" else "Шкала расхода прутка",
+            style = MaterialTheme.typography.bodyMedium,
+          )
+          Switch(
+            checked = barEnabled,
+            onCheckedChange = { barEnabled = it },
+            modifier = Modifier.testTag("edit_machine_bar_enabled"),
+          )
         }
         if (barEnabled) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text(s.autoPauseBar, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Switch(
+              checked = autoPauseOnLowBar,
+              onCheckedChange = { autoPauseOnLowBar = it },
+              modifier = Modifier.testTag("edit_machine_bar_autopause"),
+            )
+          }
           Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(
               value = barLen,
@@ -1899,6 +1979,7 @@ private fun EditMachineDialog(
               barStockEnabled = barEnabled,
               barLengthMm = len,
               barRemainingMm = rem,
+              autoPauseOnLowBar = if (barEnabled) autoPauseOnLowBar else false,
               barMaterialItemId = if (barEnabled) barMaterialItemId else null,
               partLengthMm = partLen.toDoubleOrNull() ?: 40.0,
               cutoffMm = cutoff.toDoubleOrNull() ?: 3.0,

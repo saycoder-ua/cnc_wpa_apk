@@ -686,11 +686,12 @@ private fun FloorMachineTile(
         style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )
-      if (machine.barStockEnabled && machine.barPartsRemaining <= 8) {
+      val liveBarParts = machine.liveBarPartsRemaining(nowMillis)
+      if (machine.barStockEnabled && liveBarParts <= 8) {
         Text(
-          text = "${s.barLabel}: ${machine.barPartsRemaining}",
+          text = "${s.barLabel}: $liveBarParts",
           style = MaterialTheme.typography.labelSmall,
-          color = if (machine.barPartsRemaining <= 2) StatusAlarm else StatusPaused,
+          color = if (liveBarParts <= 2) StatusAlarm else StatusPaused,
           fontWeight = FontWeight.SemiBold,
         )
       }

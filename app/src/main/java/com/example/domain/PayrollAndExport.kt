@@ -157,6 +157,117 @@ object PayrollCalculator {
       )
     }
   }
+
+  /**
+   * Calculates detailed earnings breakdown for [UserRole.OPERATOR] and [UserRole.SETTER]
+   * across the 4 production shifts ([ShiftBrigade.rotatingBrigades]) within an inclusive
+   * ISO date window [startDateIso]..[endDateIso].
+   */
+  fun calculateFourShiftPayrollByDateRange(
+    employees: List<EmployeeEntity>,
+    entries: List<TimesheetEntryEntity>,
+    startDateIso: String,
+    endDateIso: String,
+    config: WorkshopConfig,
+  ): FourShiftPayrollReport {
+    val fromIso = minOf(startDateIso, endDateIso)
+    val toIso = maxOf(startDateIso, endDateIso)
+    val entriesByEmp =
+      entries
+        .filter { it.dateIso in fromIso..toIso }
+        .groupBy { it.employeeId }
+
+    val rows =
+      ShiftBrigade.rotatingBrigades.map { brigade ->
+        val shiftStaff =
+          employees.filter { emp ->
+            ShiftBrigade.fromCode(emp.shiftType) == brigade &&
+              (emp.roleEnum == UserRole.OPERATOR || emp.roleEnum == UserRole.SETTER)
+          }
+
+        var opCount = 0
+        var opShifts = 0
+        var opHours = 0.0
+        var opOtHours = 0.0
+        var opNightHours = 0.0
+        var opBase = 0.0
+        var opNight = 0.0
+        var opOtBonus = 0.0
+        var opTotal = 0.0
+
+        var setCount = 0
+        var setShifts = 0
+        var setHours = 0.0
+        var setOtHours = 0.0
+        var setNightHours = 0.0
+        var setBase = 0.0
+        var setNight = 0.0
+        var setOtBonus = 0.0
+        var setTotal = 0.0
+
+        val empItems = mutableListOf<EmployeeShiftPayrollItem>()
+
+        for (emp in shiftStaff) {
+          val summary = calculateMonthly(emp, entriesByEmp[emp.id].orEmpty(), config)
+          empItems += EmployeeShiftPayrollItem(emp, summary)
+          val extraPay = (summary.overtimePay + summary.manualBonuses - summary.manualPenalties).coerceAtLeast(0.0)
+          when (emp.roleEnum) {
+            UserRole.OPERATOR -> {
+              opCount++
+              opShifts += summary.shiftsCount
+              opHours += summary.totalHours
+              opOtHours += summary.overtimeHours
+              opNightHours += summary.nightHours
+              opBase += summary.basePay
+              opNight += summary.nightBonusPay
+              opOtBonus += extraPay
+              opTotal += summary.totalPay
+            }
+            UserRole.SETTER -> {
+              setCount++
+              setShifts += summary.shiftsCount
+              setHours += summary.totalHours
+              setOtHours += summary.overtimeHours
+              setNightHours += summary.nightHours
+              setBase += summary.basePay
+              setNight += summary.nightBonusPay
+              setOtBonus += extraPay
+              setTotal += summary.totalPay
+            }
+            else -> Unit
+          }
+        }
+
+        FourShiftPayrollRow(
+          brigade = brigade,
+          operatorCount = opCount,
+          operatorShiftCount = opShifts,
+          operatorHours = opHours,
+          operatorOvertimeHours = opOtHours,
+          operatorNightHours = opNightHours,
+          operatorBasePay = opBase,
+          operatorNightPay = opNight,
+          operatorOvertimeAndBonusPay = opOtBonus,
+          operatorTotalPay = opTotal,
+          setterCount = setCount,
+          setterShiftCount = setShifts,
+          setterHours = setHours,
+          setterOvertimeHours = setOtHours,
+          setterNightHours = setNightHours,
+          setterBasePay = setBase,
+          setterNightPay = setNight,
+          setterOvertimeAndBonusPay = setOtBonus,
+          setterTotalPay = setTotal,
+          employeeItems = empItems.sortedWith(compareByDescending<EmployeeShiftPayrollItem> { it.summary.totalPay }.thenBy { it.employee.roleEnum.ordinal }),
+        )
+      }
+
+    return FourShiftPayrollReport(
+      startDateIso = fromIso,
+      endDateIso = toIso,
+      rows = rows,
+    )
+  }
 }
 
 data class BrigadePayrollBreakdown(
@@ -173,6 +284,53 @@ data class BrigadePayrollBreakdown(
   val shiftCount: Int,
 ) {
   val operatorAndSetterPay: Double get() = operatorPay + setterPay
+}
+
+data class EmployeeShiftPayrollItem(
+  val employee: EmployeeEntity,
+  val summary: PayrollSummary,
+)
+
+data class FourShiftPayrollRow(
+  val brigade: ShiftBrigade,
+  val operatorCount: Int,
+  val operatorShiftCount: Int,
+  val operatorHours: Double,
+  val operatorOvertimeHours: Double,
+  val operatorNightHours: Double,
+  val operatorBasePay: Double,
+  val operatorNightPay: Double,
+  val operatorOvertimeAndBonusPay: Double,
+  val operatorTotalPay: Double,
+  val setterCount: Int,
+  val setterShiftCount: Int,
+  val setterHours: Double,
+  val setterOvertimeHours: Double,
+  val setterNightHours: Double,
+  val setterBasePay: Double,
+  val setterNightPay: Double,
+  val setterOvertimeAndBonusPay: Double,
+  val setterTotalPay: Double,
+  val employeeItems: List<EmployeeShiftPayrollItem>,
+) {
+  val totalPay: Double get() = operatorTotalPay + setterTotalPay
+  val totalHours: Double get() = operatorHours + setterHours
+  val totalShifts: Int get() = operatorShiftCount + setterShiftCount
+  val totalExtraPay: Double get() = operatorNightPay + operatorOvertimeAndBonusPay + setterNightPay + setterOvertimeAndBonusPay
+}
+
+data class FourShiftPayrollReport(
+  val startDateIso: String,
+  val endDateIso: String,
+  val rows: List<FourShiftPayrollRow>,
+) {
+  val totalOperatorPay: Double get() = rows.sumOf { it.operatorTotalPay }
+  val totalSetterPay: Double get() = rows.sumOf { it.setterTotalPay }
+  val totalPay: Double get() = rows.sumOf { it.totalPay }
+  val totalOperatorHours: Double get() = rows.sumOf { it.operatorHours }
+  val totalSetterHours: Double get() = rows.sumOf { it.setterHours }
+  val totalHours: Double get() = totalOperatorHours + totalSetterHours
+  val totalOvertimeAndNightPay: Double get() = rows.sumOf { it.totalExtraPay }
 }
 
 object CsvExporter {

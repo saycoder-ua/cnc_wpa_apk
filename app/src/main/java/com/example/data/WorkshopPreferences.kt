@@ -72,6 +72,9 @@ class WorkshopPreferences(context: Context) {
       localServerPort = prefs.getInt(KEY_LOCAL_SERVER_PORT, 8080).coerceIn(1024, 65535),
       localServerKey = localServerKey,
       tgBotPollingEnabled = prefs.getBoolean(KEY_TG_BOT_POLLING, true),
+      tgDailyDigestEnabled = prefs.getBoolean(KEY_TG_DAILY_DIGEST, true),
+      tgDailyDigestHour = prefs.getInt(KEY_TG_DAILY_DIGEST_HOUR, 20).coerceIn(0, 23),
+      lastDailyDigestDateIso = prefs.getString(KEY_LAST_DAILY_DIGEST_DATE, "") ?: "",
     )
   }
 
@@ -102,6 +105,9 @@ class WorkshopPreferences(context: Context) {
       .putInt(KEY_LOCAL_SERVER_PORT, config.localServerPort.coerceIn(1024, 65535))
       .putString(KEY_LOCAL_SERVER_KEY, config.localServerKey.trim())
       .putBoolean(KEY_TG_BOT_POLLING, config.tgBotPollingEnabled)
+      .putBoolean(KEY_TG_DAILY_DIGEST, config.tgDailyDigestEnabled)
+      .putInt(KEY_TG_DAILY_DIGEST_HOUR, config.tgDailyDigestHour.coerceIn(0, 23))
+      .putString(KEY_LAST_DAILY_DIGEST_DATE, config.lastDailyDigestDateIso)
       .apply()
   }
 
@@ -206,6 +212,18 @@ class WorkshopPreferences(context: Context) {
     prefs.edit().putBoolean(KEY_BRIGADE_ROSTER_V2_SEEDED, true).apply()
   }
 
+  fun isMillingBarV3Seeded(): Boolean = prefs.getBoolean(KEY_MILLING_BAR_V3_SEEDED, false)
+
+  fun markMillingBarV3Seeded() {
+    prefs.edit().putBoolean(KEY_MILLING_BAR_V3_SEEDED, true).apply()
+  }
+
+  fun isBrigadeTimesheetsV4Seeded(): Boolean = prefs.getBoolean(KEY_BRIGADE_TIMESHEETS_V4_SEEDED, false)
+
+  fun markBrigadeTimesheetsV4Seeded() {
+    prefs.edit().putBoolean(KEY_BRIGADE_TIMESHEETS_V4_SEEDED, true).apply()
+  }
+
   companion object {
     private const val PREFS_NAME = "cnc_plus_wpa_prefs"
     private const val KEY_DEVICE_ID = "device_id"
@@ -235,7 +253,12 @@ class WorkshopPreferences(context: Context) {
     private const val KEY_LOCAL_SERVER_PORT = "local_server_port"
     private const val KEY_LOCAL_SERVER_KEY = "local_server_key"
     private const val KEY_TG_BOT_POLLING = "tg_bot_polling"
+    private const val KEY_TG_DAILY_DIGEST = "tg_daily_digest_enabled"
+    private const val KEY_TG_DAILY_DIGEST_HOUR = "tg_daily_digest_hour"
+    private const val KEY_LAST_DAILY_DIGEST_DATE = "last_daily_digest_date_iso"
     private const val KEY_ALERT_COOLDOWNS_JSON = "alert_cooldowns_json"
     private const val KEY_BRIGADE_ROSTER_V2_SEEDED = "brigade_roster_v2_seeded"
+    private const val KEY_MILLING_BAR_V3_SEEDED = "milling_bar_v3_seeded"
+    private const val KEY_BRIGADE_TIMESHEETS_V4_SEEDED = "brigade_timesheets_v4_seeded"
   }
 }

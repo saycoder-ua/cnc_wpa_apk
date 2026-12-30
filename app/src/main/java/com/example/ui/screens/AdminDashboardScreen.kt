@@ -1021,13 +1021,16 @@ fun AdminDashboardScreen(
               maxLines = 1,
               overflow = TextOverflow.Ellipsis,
             )
-          } else if (m.barStockEnabled && m.barPartsRemaining <= 8) {
-            Text(
-              text = "${s.barLabel}: ${m.barPartsRemaining} ${s.pcs}",
-              style = MaterialTheme.typography.labelSmall,
-              color = if (m.barPartsRemaining <= 2) StatusAlarm else StatusPaused,
-              fontWeight = FontWeight.SemiBold,
-            )
+          } else {
+            val liveBarParts = m.liveBarPartsRemaining(nowMillis)
+            if (m.barStockEnabled && liveBarParts <= 8) {
+              Text(
+                text = "${s.barLabel}: $liveBarParts ${s.pcs}",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (liveBarParts <= 2) StatusAlarm else StatusPaused,
+                fontWeight = FontWeight.SemiBold,
+              )
+            }
           }
         }
       }

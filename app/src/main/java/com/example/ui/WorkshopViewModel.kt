@@ -66,8 +66,11 @@ import com.example.sync.GoogleSheetsClient
 import com.example.sync.LocalServerStatus
 import com.example.sync.LocalSyncHttpServer
 import com.example.sync.NetworkResult
+import com.example.sync.OfflineMutation
 import com.example.sync.OfflineSyncQueueStore
 import com.example.sync.PendingSyncSummary
+import com.example.sync.SyncConflictLogStore
+import com.example.sync.SyncConflictRecord
 import com.example.sync.SyncMergeEngine
 import com.example.sync.TelegramBotClient
 import com.example.sync.TelegramUpdate
@@ -94,6 +97,10 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
   private val prefs = WorkshopPreferences(application)
   private val offlineQueueStore = OfflineSyncQueueStore(application)
   val offlineQueueCount: StateFlow<Int> = offlineQueueStore.pendingCount
+  val offlineQueueItems: StateFlow<List<OfflineMutation>> = offlineQueueStore.items
+
+  private val conflictLogStore = SyncConflictLogStore(application)
+  val syncConflicts: StateFlow<List<SyncConflictRecord>> = conflictLogStore.records
 
   private val connectivityManager =
     application.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -160,15 +167,28 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
   private val _snackbarMessages = MutableSharedFlow<String>(extraBufferCapacity = 10)
   val snackbarMessages = _snackbarMessages.asSharedFlow()
 
+  private val alarmTelegramDispatchedKeys = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+  private val sosTelegramDispatchedIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
   private val localSyncServer =
     LocalSyncHttpServer(
       workshopNameProvider = { _config.value.workshopName },
       deviceIdProvider = { _config.value.deviceId },
       mergeHandler = { incoming ->
         val local = collectSnapshot()
+        val prevMachineStatusById = local.machines.associate { it.id to it.statusEnum }
+        val prevSosIds = local.sosAlerts.map { it.id }.toSet()
         val merged = SyncMergeEngine.merge(local, incoming)
         applySnapshot(merged.snapshot)
+        if (merged.conflicts.isNotEmpty()) {
+          conflictLogStore.appendAll(merged.conflicts, source = "LAN_CLIENT")
+        }
         checkToolAndMaintenanceAlertsNow()
+        dispatchInstantServerAlertsAsync(
+          merged = merged.snapshot,
+          prevMachineStatusById = prevMachineStatusById,
+          prevSosIds = prevSosIds,
+        )
         merged.snapshot
       },
       assetProvider = { path -> readPwaAsset(path) },
@@ -239,6 +259,7 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
             sosAlerts = sos.count { !it.synced },
             timesheets = ts.count { !it.synced },
             productionOrders = ord.count { !it.synced },
+            totalTracked = dt.size + df.size + sos.size + ts.size + ord.size,
           )
         },
         combine(shiftHandovers, inventoryItems, inventoryMovements, shiftChecklists, auditLogs) { h, inv, mv, cl, aud ->
@@ -248,12 +269,18 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
             inventoryMovements = mv.count { !it.synced },
             shiftChecklists = cl.count { !it.synced },
             auditLogs = aud.count { !it.synced },
+            totalTracked = h.size + inv.size + mv.size + cl.size + aud.size,
           )
         },
         combine(qualityInspections, maintenanceTasks, techCards) { qi, mnt, tc ->
-          Triple(qi.count { !it.synced }, mnt.count { !it.synced }, tc.count { !it.synced })
+          intArrayOf(
+            qi.count { !it.synced },
+            mnt.count { !it.synced },
+            tc.count { !it.synced },
+            qi.size + mnt.size + tc.size,
+          )
         },
-      ) { a, b, (qiCount, mntCount, tcCount) ->
+      ) { a, b, c ->
         PendingSyncSummary(
           downtimes = a.downtimes,
           defects = a.defects,
@@ -264,10 +291,11 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
           inventoryItems = b.inventoryItems,
           inventoryMovements = b.inventoryMovements,
           shiftChecklists = b.shiftChecklists,
-          qualityInspections = qiCount,
-          maintenanceTasks = mntCount,
-          techCards = tcCount,
+          qualityInspections = c[0],
+          maintenanceTasks = c[1],
+          techCards = c[2],
           auditLogs = b.auditLogs,
+          totalTracked = a.totalTracked + b.totalTracked + c[3],
         )
       }
       .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PendingSyncSummary())
@@ -278,6 +306,14 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
       if (!prefs.isBrigadeRosterV2Seeded()) {
         WorkshopSeeder.ensureFourBrigadeRoster(db)
         prefs.markBrigadeRosterV2Seeded()
+      }
+      if (!prefs.isMillingBarV3Seeded()) {
+        WorkshopSeeder.ensureMillingBarDefaults(db)
+        prefs.markMillingBarV3Seeded()
+      }
+      if (!prefs.isBrigadeTimesheetsV4Seeded()) {
+        WorkshopSeeder.ensureFourBrigadeTimesheetsSeeded(db, _config.value.deviceId)
+        prefs.markBrigadeTimesheetsV4Seeded()
       }
       WorkshopSeeder.seedInventoryIfEmpty(db)
       WorkshopSeeder.seedQualityInspectionsIfEmpty(db)
@@ -356,6 +392,14 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
           ToolAndMaintenanceAlertCoordinator.checkAndDispatch(getApplication(), db, prefs)
         }
         delay(30_000L)
+      }
+    }
+    // Automated end-of-day shift summary digest in Telegram (runs once per day at configured hour)
+    viewModelScope.launch {
+      delay(5000L)
+      while (true) {
+        runCatching { maybeDispatchScheduledDailyDigest() }
+        delay(60_000L)
       }
     }
   }
@@ -547,11 +591,13 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
         val durSec = ((now - openDt.startedAt) / 1000L).coerceAtLeast(0L)
         db.downtimeDao().upsert(openDt.copy(endedAt = now, durationSec = durSec, synced = false))
       }
+      val committedBarMm = if (machine.barStockEnabled) machine.liveBarRemainingMm(now) else machine.barRemainingMm
       val updated =
         machine.copy(
           status = MachineStatus.SETUP.name,
           elapsedRunMillis = elapsed,
           lastTickMillis = now,
+          barRemainingMm = committedBarMm,
           setupElapsedMillis = baseSetupMs,
           setupStartedAtMillis = now,
           currentDowntimeReasonCode = 1,
@@ -658,11 +704,13 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
           targetStatus == MachineStatus.SETUP -> now
           else -> 0L
         }
+      val committedBarMm = if (machine.barStockEnabled) machine.liveBarRemainingMm(now) else machine.barRemainingMm
       val updated =
         machine.copy(
           status = targetStatus.name,
           elapsedRunMillis = elapsed,
           lastTickMillis = now,
+          barRemainingMm = committedBarMm,
           setupElapsedMillis = newSetupElapsed,
           setupStartedAtMillis = newSetupStarted,
           currentDowntimeReasonCode = reasonCode,
@@ -704,11 +752,20 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
           body = "${machine.name} · ${DowntimeCatalog.labelFor(reasonCode, lang)}${if (note.isNotBlank()) " — ${note.trim()}" else ""}",
         )
       }
-      val esc = TelegramBotFormatter::escapeHtml
-      notifyTelegramIfConfigured(
-        isEnabled = _config.value.tgNotifyPause,
-        text = "⏸ <b>${esc(machine.code)}</b> (${esc(machine.name)})\nСтатус: ${esc(targetStatus.labelRu)}\nПричина: ${esc(reasonLabel)}${if (note.isNotBlank()) "\nКомментарий: <i>${esc(note.trim())}</i>" else ""}",
-      )
+      if (targetStatus == MachineStatus.ALARM) {
+        dispatchServerAlarmReport(
+          machine = updated,
+          downtime = newDt,
+          operatorName = user?.fullName.orEmpty(),
+          sourceLabel = "Сервер / Цех",
+        )
+      } else {
+        val esc = TelegramBotFormatter::escapeHtml
+        notifyTelegramIfConfigured(
+          isEnabled = _config.value.tgNotifyPause,
+          text = "⏸ <b>${esc(machine.code)}</b> (${esc(machine.name)})\nСтатус: ${esc(targetStatus.labelRu)}\nПричина: ${esc(reasonLabel)}${if (note.isNotBlank()) "\nКомментарий: <i>${esc(note.trim())}</i>" else ""}",
+        )
+      }
     }
   }
 
@@ -727,6 +784,7 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
             status = MachineStatus.PAUSED.name,
             elapsedRunMillis = m.currentElapsedRunMillis(now),
             lastTickMillis = now,
+            barRemainingMm = if (m.barStockEnabled) m.liveBarRemainingMm(now) else m.barRemainingMm,
             currentDowntimeReasonCode = 11,
             updatedAt = now,
             updatedByDeviceId = _config.value.deviceId,
@@ -909,6 +967,43 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
       emitMessage(
         if (lang == AppLanguage.UK) "${machine.code}: завантажено пруток ${"%.0f".format(len)} мм$deductSuffix"
         else "${machine.code}: загружен пруток ${"%.0f".format(len)} мм$deductSuffix"
+      )
+    }
+  }
+
+  fun quickEnableBarStock(machine: MachineEntity) {
+    val lang = _config.value.language
+    if (!canControlMachine(machine)) {
+      emitMessage(
+        if (lang == AppLanguage.UK) "Немає прав на налаштування прутка ${machine.code}"
+        else "Нет прав на настройку прутка ${machine.code}"
+      )
+      return
+    }
+    viewModelScope.launch {
+      val now = System.currentTimeMillis()
+      val isMilling = machine.machineType.contains("фрез", ignoreCase = true)
+      val barLen = if (machine.barLengthMm > 0.0) machine.barLengthMm else if (isMilling) 2000.0 else 3000.0
+      val partLen = if (machine.partLengthMm > 0.0) machine.partLengthMm else if (isMilling) 120.0 else 45.0
+      val cutoff = if (machine.cutoffMm > 0.0) machine.cutoffMm else 3.0
+      val rem = if (machine.barRemainingMm > 0.0) machine.barRemainingMm.coerceAtMost(barLen) else barLen
+      val updated =
+        machine.copy(
+          barStockEnabled = true,
+          barLengthMm = barLen,
+          partLengthMm = partLen,
+          cutoffMm = cutoff,
+          barRemainingMm = rem,
+          barTotalCount = machine.barTotalCount.coerceAtLeast(1),
+          updatedAt = now,
+          updatedByDeviceId = _config.value.deviceId,
+          version = machine.version + 1,
+        )
+      db.machineDao().upsert(updated)
+      logAudit("BAR_ENABLE", machine.code, "Включена шкала прутка: ${barLen.toInt()} мм (дет. ${partLen.toInt()} мм)")
+      emitMessage(
+        if (lang == AppLanguage.UK) "${machine.code}: шкалу прутка увімкнено"
+        else "${machine.code}: шкала прутка включена"
       )
     }
   }
@@ -1651,10 +1746,10 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
         title = "🚨 SOS: ${category.localizedLabel(lang)}",
         body = "$machineName — ${message.ifBlank { user.fullName }}",
       )
-      val esc = TelegramBotFormatter::escapeHtml
-      notifyTelegramIfConfigured(
-        isEnabled = _config.value.tgNotifySos,
-        text = "🚨 <b>SOS: ${esc(category.labelRu)}</b>\nСтанок: <b>${esc(machineName)}</b>\nВызвал: ${esc(user.fullName)}${if (message.isNotBlank()) "\nСообщение: <i>${esc(message.trim())}</i>" else ""}",
+      dispatchServerSosReport(
+        alert = alert,
+        machine = machine,
+        sourceLabel = "Сервер / Цех",
       )
     }
   }
@@ -1815,6 +1910,95 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
     }
   }
 
+  fun deleteTimesheetEntryByEmployeeDate(employeeId: String, dateIso: String) {
+    val user = _currentUser.value ?: return
+    val lang = _config.value.language
+    if (!currentPermissions().canEditTimesheet && user.roleEnum != UserRole.ADMIN) return
+    viewModelScope.launch {
+      val id = "${employeeId}_$dateIso"
+      db.timesheetDao().deleteById(id)
+      logAudit("TIMESHEET_DELETE", id, "Сброшена смена на дату $dateIso (по графику)")
+      emitMessage(
+        if (lang == AppLanguage.UK) "Скинуто за $dateIso"
+        else "Сброшено за $dateIso"
+      )
+    }
+  }
+
+  fun fillWindowByBrigadeCycle(startDateIso: String, daysCount: Int = 7) {
+    val user = _currentUser.value ?: return
+    val lang = _config.value.language
+    if (!currentPermissions().canEditTimesheet && user.roleEnum != UserRole.ADMIN) {
+      emitMessage(if (lang == AppLanguage.UK) "Немає прав на планування графіка" else "Нет прав на планирование графика")
+      return
+    }
+    viewModelScope.launch {
+      val start = com.example.domain.ShiftScheduleHelper.parseIsoDate(startDateIso)
+      val count = daysCount.coerceIn(1, 31)
+      val employees = db.employeeDao().getAll().filter { it.isActive }
+      val templates = db.shiftTemplateDao().getAll().associateBy { it.id }
+      val existingMap = db.timesheetDao().getAll().associateBy { it.id }
+      val fmt = DateTimeFormatter.ISO_LOCAL_DATE
+      val now = System.currentTimeMillis()
+      val batch = mutableListOf<TimesheetEntryEntity>()
+
+      for (emp in employees) {
+        val brigade = com.example.domain.ShiftBrigade.fromCode(emp.shiftType)
+        for (offset in 0 until count) {
+          val date = start.plusDays(offset.toLong())
+          val phase = com.example.domain.ShiftScheduleHelper.resolveBrigadePhase(brigade, date)
+          if (!phase.isWorking) continue
+          val dateIso = date.format(fmt)
+          val id = "${emp.id}_$dateIso"
+          if (existingMap.containsKey(id)) continue // preserve manual overrides
+          val tplId =
+            when (phase) {
+              com.example.domain.BrigadeDayPhase.NIGHT -> "shift-12-night"
+              com.example.domain.BrigadeDayPhase.OFFICE_5_2 -> "shift-5-2"
+              else -> "shift-12-day"
+            }
+          val tpl = templates[tplId]
+          val planned = tpl?.hours ?: if (phase == com.example.domain.BrigadeDayPhase.OFFICE_5_2) 8.0 else 11.5
+          val nightHrs = tpl?.nightHours ?: if (phase == com.example.domain.BrigadeDayPhase.NIGHT) 8.0 else 0.0
+          batch +=
+            TimesheetEntryEntity(
+              id = id,
+              employeeId = emp.id,
+              dateIso = dateIso,
+              shiftTemplateId = tpl?.id ?: tplId,
+              shiftLabel = tpl?.shortCode ?: phase.shortCode,
+              plannedHours = planned,
+              actualHours = planned,
+              overtimeHours = 0.0,
+              nightHours = nightHrs,
+              multiplier = tpl?.multiplier ?: 1.0,
+              updatedAt = now,
+              updatedByDeviceId = _config.value.deviceId,
+              version = 1L,
+              synced = false,
+            )
+        }
+      }
+
+      if (batch.isNotEmpty()) {
+        db.timesheetDao().upsertAll(batch)
+        batch.forEach { entry ->
+          offlineQueueStore.enqueue("timesheet", entry.id, entry.updatedAt, entry.version, entry.updatedByDeviceId)
+        }
+        logAudit("SHIFT_FILL_CYCLE", startDateIso, "Заполнено смен по циклам: ${batch.size} на $count дн.")
+        emitMessage(
+          if (lang == AppLanguage.UK) "Заповнено змін по циклу: ${batch.size}"
+          else "Заполнено смен по циклу: ${batch.size}"
+        )
+      } else {
+        emitMessage(
+          if (lang == AppLanguage.UK) "Усі робочі зміни за період вже заповнені"
+          else "Все рабочие смены за период уже заполнены"
+        )
+      }
+    }
+  }
+
   fun fillTimesheetRange(
     employeeId: String,
     month: YearMonth,
@@ -1890,6 +2074,36 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
       val brigade = com.example.domain.ShiftBrigade.fromCode(shiftType)
       logAudit("SHIFT_BRIGADE", employee.fullName, "Бригада: ${brigade.shortCode}")
       emitMessage("${employee.fullName}: ${brigade.shortCode}")
+    }
+  }
+
+  fun autoDistributeEmployeesToShifts() {
+    val user = _currentUser.value ?: return
+    val lang = _config.value.language
+    if (!currentPermissions().canEditTimesheet && user.roleEnum != UserRole.ADMIN) {
+      emitMessage(if (lang == AppLanguage.UK) "Немає прав на розподіл змін" else "Нет прав на распределение смен")
+      return
+    }
+    viewModelScope.launch {
+      val now = System.currentTimeMillis()
+      val all = db.employeeDao().getAll()
+      val updates = com.example.domain.ShiftScheduleHelper.computeBalancedBrigadeAssignments(all, forceRebalance = true, nowMillis = now)
+      if (updates.isNotEmpty()) {
+        db.employeeDao().upsertAll(updates)
+        _currentUser.value?.let { cur ->
+          updates.firstOrNull { it.id == cur.id }?.let { _currentUser.value = it }
+        }
+        logAudit("SHIFT_AUTO_DISTRIBUTE", "Персонал", "Распределено сотрудников по сменам: ${updates.size}")
+        emitMessage(
+          if (lang == AppLanguage.UK) "Розподілено по змінах: ${updates.size} прац."
+          else "Распределено по сменам: ${updates.size} сотр."
+        )
+      } else {
+        emitMessage(
+          if (lang == AppLanguage.UK) "Усі співробітники вже збалансовані по змінах 1–5"
+          else "Все сотрудники уже распределены по сменам 1–5"
+        )
+      }
     }
   }
 
@@ -2075,6 +2289,7 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
     assignedMachineIds: String,
     newPin: String,
     shiftType: String = existing?.shiftType ?: "BRIGADE_1",
+    isActive: Boolean = existing?.isActive ?: true,
   ) {
     val user = _currentUser.value ?: return
     if (user.roleEnum != UserRole.ADMIN) {
@@ -2106,7 +2321,7 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
           shiftType = shiftType.ifBlank { "BRIGADE_1" },
           telegramId = telegramId.filter { it.isDigit() || it == '-' }.take(20),
           assignedMachineIds = assignedMachineIds,
-          isActive = existing?.isActive ?: true,
+          isActive = isActive,
           mustChangePin = if (existing == null) true else if (newPin.isNotBlank()) true else existing.mustChangePin,
           accessKeyHash = existing?.accessKeyHash ?: PinSecurity.hashToken(PinSecurity.generateAccessKeyToken()),
           updatedAt = System.currentTimeMillis(),
@@ -2946,6 +3161,9 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
           val report = SyncMergeEngine.merge(local, res.data)
           applySnapshot(report.snapshot)
           offlineQueueStore.markSyncedUpTo(started)
+          if (report.conflicts.isNotEmpty()) {
+            conflictLogStore.appendAll(report.conflicts, source = "SERVER_SYNC")
+          }
           val updatedCfg = cfg.copy(lastSyncAt = System.currentTimeMillis())
           _config.value = updatedCfg
           prefs.saveConfig(updatedCfg)
@@ -2971,6 +3189,82 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
           _syncState.value = SyncStateKind.OFFLINE_ERROR
           if (!silent) emitMessage(res.messageRu)
         }
+      }
+    }
+  }
+
+  fun clearSyncConflicts() {
+    conflictLogStore.clear()
+    val uk = _config.value.language == AppLanguage.UK
+    emitMessage(if (uk) "Журнал конфліктів очищено" else "Журнал конфликтов очищен")
+  }
+
+  private suspend fun buildDailyShiftDigestText(now: Long = System.currentTimeMillis()): Pair<String, String> {
+    val cfg = _config.value
+    val dateIso = LocalDate.now().toString()
+    val dayStart = LocalDate.now().atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+    val text =
+      TelegramBotFormatter.formatDailyShiftDigest(
+        workshopName = cfg.workshopName,
+        dateIso = dateIso,
+        machines = db.machineDao().getAll(),
+        downtimes = db.downtimeDao().getAll(),
+        defects = db.defectDao().getAll(),
+        sosAlerts = db.sosDao().getAll(),
+        employees = db.employeeDao().getAll(),
+        timesheets = db.timesheetDao().getAll(),
+        inspections = db.qualityInspectionDao().getAll(),
+        config = cfg,
+        nowMillis = now,
+        conflictsResolvedToday = conflictLogStore.countSince(dayStart),
+      )
+    return dateIso to text
+  }
+
+  private suspend fun maybeDispatchScheduledDailyDigest() {
+    val cfg = _config.value
+    if (!cfg.tgDailyDigestEnabled) return
+    val token = cfg.telegramBotToken.trim()
+    val target = cfg.telegramChatId.ifBlank { cfg.telegramAdminId }.trim()
+    if (token.isEmpty() || target.isEmpty()) return
+    val nowTime = java.time.LocalDateTime.now()
+    val todayIso = nowTime.toLocalDate().toString()
+    if (cfg.lastDailyDigestDateIso == todayIso) return
+    if (nowTime.hour < cfg.tgDailyDigestHour) return
+
+    val (_, html) = buildDailyShiftDigestText(System.currentTimeMillis())
+    val res = TelegramBotClient.sendMessage(token, target, html, htmlMode = true)
+    if (res is NetworkResult.Success) {
+      val updated = _config.value.copy(lastDailyDigestDateIso = todayIso)
+      _config.value = updated
+      prefs.saveConfig(updated)
+      logAudit("TG_DAILY_DIGEST", todayIso, "Автосводка смен отправлена в Telegram")
+    }
+  }
+
+  fun sendDailyShiftDigestToTelegram() {
+    val cfg = _config.value
+    val uk = cfg.language == AppLanguage.UK
+    val token = cfg.telegramBotToken.trim()
+    val target = cfg.telegramChatId.ifBlank { cfg.telegramAdminId }.trim()
+    if (token.isEmpty() || target.isEmpty()) {
+      emitMessage(
+        if (uk) "Вкажіть токен бота і Chat/Admin ID в налаштуваннях Telegram"
+        else "Укажите токен бота и Chat/Admin ID в настройках Telegram"
+      )
+      return
+    }
+    viewModelScope.launch {
+      val (dateIso, html) = buildDailyShiftDigestText(System.currentTimeMillis())
+      when (val res = TelegramBotClient.sendMessage(token, target, html, htmlMode = true)) {
+        is NetworkResult.Success -> {
+          val updated = _config.value.copy(lastDailyDigestDateIso = dateIso)
+          _config.value = updated
+          prefs.saveConfig(updated)
+          logAudit("TG_DAILY_DIGEST", dateIso, "Ручная сводка смен отправлена в Telegram")
+          emitMessage(if (uk) "Підсумкове зведення змін відправлено в Telegram" else "Итоговая сводка смен отправлена в Telegram")
+        }
+        is NetworkResult.Error -> emitMessage(res.messageRu)
       }
     }
   }
@@ -3365,6 +3659,12 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
             nowMillis = now,
             lang = lang,
           )
+        replyMarkup = TelegramBotFormatter.quickNavInlineKeyboard(lang)
+      }
+
+      TelegramBotCommand.Digest -> {
+        val (_, digestHtml) = buildDailyShiftDigestText(now)
+        replyText = digestHtml
         replyMarkup = TelegramBotFormatter.quickNavInlineKeyboard(lang)
       }
 
@@ -3772,6 +4072,134 @@ class WorkshopViewModel(application: Application) : AndroidViewModel(application
     if (snapshot.qualityInspections.isNotEmpty()) db.qualityInspectionDao().upsertAll(snapshot.qualityInspections)
     if (snapshot.maintenanceTasks.isNotEmpty()) db.maintenanceDao().upsertAll(snapshot.maintenanceTasks)
     if (snapshot.techCards.isNotEmpty()) db.techCardDao().upsertAll(snapshot.techCards)
+  }
+
+  private fun dispatchInstantServerAlertsAsync(
+    merged: WorkshopSnapshot,
+    prevMachineStatusById: Map<String, MachineStatus>,
+    prevSosIds: Set<String>,
+  ) {
+    val newlyAlarmed =
+      merged.machines.filter { m ->
+        m.statusEnum == MachineStatus.ALARM && prevMachineStatusById[m.id] != MachineStatus.ALARM
+      }
+    val newOpenSos =
+      merged.sosAlerts.filter { s ->
+        s.statusEnum == SosStatus.OPEN && !prevSosIds.contains(s.id)
+      }
+    if (newlyAlarmed.isEmpty() && newOpenSos.isEmpty()) return
+
+    val lang = _config.value.language
+    val machinesById = merged.machines.associateBy { it.id }
+    val empById = merged.employees.associateBy { it.id }
+    val openDowntimesByMachine =
+      merged.downtimes
+        .filter { it.endedAt == null }
+        .sortedByDescending { it.startedAt }
+        .associateBy { it.machineId }
+
+    viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+      for (m in newlyAlarmed) {
+        val dt = openDowntimesByMachine[m.id]
+        CncNotificationHelper.showDowntimeAlert(
+          context = getApplication(),
+          notificationId = m.id.hashCode(),
+          title = "🚨 ${m.code}: ${MachineStatus.ALARM.localizedLabel(lang)}",
+          body = dt?.reasonLabel ?: DowntimeCatalog.labelFor(m.currentDowntimeReasonCode ?: 5, lang),
+        )
+        val opName = dt?.operatorName?.ifBlank { null } ?: m.assignedOperatorId?.let { empById[it]?.fullName }.orEmpty()
+        dispatchServerAlarmReport(
+          machine = m,
+          downtime = dt,
+          operatorName = opName,
+          sourceLabel = if (lang == AppLanguage.UK) "LAN / PWA клієнт" else "LAN / PWA клиент",
+        )
+      }
+      for (sos in newOpenSos) {
+        CncNotificationHelper.showSosAlert(
+          context = getApplication(),
+          notificationId = sos.id.hashCode(),
+          title = "🚨 SOS: ${sos.categoryEnum.localizedLabel(lang)}",
+          body = "${sos.machineName} — ${sos.message.ifBlank { sos.requestedByName }}",
+        )
+        dispatchServerSosReport(
+          alert = sos,
+          machine = machinesById[sos.machineId],
+          sourceLabel = if (lang == AppLanguage.UK) "LAN / PWA клієнт" else "LAN / PWA клиент",
+        )
+      }
+    }
+  }
+
+  private suspend fun dispatchServerAlarmReport(
+    machine: MachineEntity,
+    downtime: DowntimeEventEntity?,
+    operatorName: String,
+    sourceLabel: String,
+  ) {
+    val key = "${machine.id}:${machine.updatedAt}:${machine.version}"
+    if (!alarmTelegramDispatchedKeys.add(key)) return
+    val cfg = _config.value
+    if (cfg.telegramBotToken.isBlank()) return
+    val targetChat = cfg.telegramChatId.ifBlank { cfg.telegramAdminId }
+    if (targetChat.isBlank()) return
+
+    val now = System.currentTimeMillis()
+    val html =
+      TelegramBotFormatter.formatServerAlarmReport(
+        workshopName = cfg.workshopName,
+        machine = machine,
+        downtime = downtime,
+        operatorName = operatorName,
+        nowMillis = now,
+        lang = cfg.language,
+        sourceLabel = sourceLabel,
+      )
+    val res =
+      TelegramBotClient.sendMessage(
+        botToken = cfg.telegramBotToken,
+        chatId = targetChat,
+        text = html,
+        htmlMode = true,
+        replyMarkupJson = TelegramBotFormatter.quickNavInlineKeyboard(cfg.language),
+      )
+    if (res is NetworkResult.Success) {
+      logAudit("TG_SERVER_ALARM", machine.code, "Мгновенный отчёт ALARM отправлен в Telegram ($sourceLabel)")
+    }
+  }
+
+  private suspend fun dispatchServerSosReport(
+    alert: SosAlertEntity,
+    machine: MachineEntity?,
+    sourceLabel: String,
+  ) {
+    if (!sosTelegramDispatchedIds.add(alert.id)) return
+    val cfg = _config.value
+    if (!cfg.tgNotifySos || cfg.telegramBotToken.isBlank()) return
+    val targetChat = cfg.telegramChatId.ifBlank { cfg.telegramAdminId }
+    if (targetChat.isBlank()) return
+
+    val now = System.currentTimeMillis()
+    val html =
+      TelegramBotFormatter.formatServerSosReport(
+        workshopName = cfg.workshopName,
+        alert = alert,
+        machine = machine,
+        nowMillis = now,
+        lang = cfg.language,
+        sourceLabel = sourceLabel,
+      )
+    val res =
+      TelegramBotClient.sendMessage(
+        botToken = cfg.telegramBotToken,
+        chatId = targetChat,
+        text = html,
+        htmlMode = true,
+        replyMarkupJson = TelegramBotFormatter.quickNavInlineKeyboard(cfg.language),
+      )
+    if (res is NetworkResult.Success) {
+      logAudit("TG_SERVER_SOS", alert.machineName, "Мгновенный отчёт SOS отправлен в Telegram ($sourceLabel)")
+    }
   }
 
   private suspend fun notifyTelegramIfConfigured(isEnabled: Boolean, text: String) {

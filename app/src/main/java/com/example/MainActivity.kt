@@ -185,6 +185,9 @@ private fun CncAppRoot(vm: WorkshopViewModel) {
   val maintenanceTasks by vm.maintenanceTasks.collectAsStateWithLifecycle()
   val techCards by vm.techCards.collectAsStateWithLifecycle()
   val pendingSyncSummary by vm.pendingSyncSummary.collectAsStateWithLifecycle()
+  val offlineQueueCount by vm.offlineQueueCount.collectAsStateWithLifecycle()
+  val offlineQueueItems by vm.offlineQueueItems.collectAsStateWithLifecycle()
+  val syncConflicts by vm.syncConflicts.collectAsStateWithLifecycle()
   val permissions by vm.permissions.collectAsStateWithLifecycle()
   val nowMillis by vm.nowMillis.collectAsStateWithLifecycle()
   val syncState by vm.syncState.collectAsStateWithLifecycle()
@@ -370,14 +373,15 @@ private fun CncAppRoot(vm: WorkshopViewModel) {
                 onClick = { showSyncQueueDialog = true },
                 modifier = Modifier.testTag("topbar_sync_button"),
               ) {
-                if (pendingSyncSummary.total > 0) {
+                val badgeCount = maxOf(pendingSyncSummary.total, offlineQueueCount)
+                if (badgeCount > 0) {
                   BadgedBox(
                     badge = {
                       Badge(
                         containerColor = if (syncState == SyncStateKind.OFFLINE_ERROR) StatusAlarm else StatusPaused,
                       ) {
                         Text(
-                          text = if (pendingSyncSummary.total > 99) "99+" else pendingSyncSummary.total.toString(),
+                          text = if (badgeCount > 99) "99+" else badgeCount.toString(),
                         )
                       }
                     }
@@ -456,7 +460,8 @@ private fun CncAppRoot(vm: WorkshopViewModel) {
           contentAlignment = Alignment.TopCenter,
         ) {
           Column(modifier = Modifier.fillMaxSize().widthIn(max = 960.dp)) {
-            if (syncState == SyncStateKind.OFFLINE_ERROR || (config.serverUrl.isNotBlank() && pendingSyncSummary.total > 0)) {
+            val queueDisplayCount = maxOf(pendingSyncSummary.total, offlineQueueCount)
+            if (syncState == SyncStateKind.OFFLINE_ERROR || (config.serverUrl.isNotBlank() && queueDisplayCount > 0)) {
               val uk = s.lang == AppLanguage.UK
               val isErr = syncState == SyncStateKind.OFFLINE_ERROR
               Surface(
@@ -473,18 +478,21 @@ private fun CncAppRoot(vm: WorkshopViewModel) {
                 ) {
                   Text(
                     text =
-                      if (isErr) {
-                        if (uk) "Офлайн · у черзі: ${pendingSyncSummary.total}"
-                        else "Офлайн · в очереди: ${pendingSyncSummary.total}"
-                      } else {
-                        if (uk) "Очікує синхронізації: ${pendingSyncSummary.total}"
-                        else "Ожидает синхронизации: ${pendingSyncSummary.total}"
+                      buildString {
+                        if (isErr) {
+                          append(if (uk) "Офлайн · у черзі: $queueDisplayCount" else "Офлайн · в очереди: $queueDisplayCount")
+                        } else {
+                          append(if (uk) "Очікує синхронізації: $queueDisplayCount" else "Ожидает синхронизации: $queueDisplayCount")
+                        }
+                        if (syncConflicts.isNotEmpty()) {
+                          append(if (uk) " · конфл.: ${syncConflicts.size}" else " · конфл.: ${syncConflicts.size}")
+                        }
                       },
                     style = MaterialTheme.typography.labelMedium,
                     color = if (isErr) StatusAlarm else StatusPaused,
                   )
                   Text(
-                    text = if (uk) "Деталі" else "Детали",
+                    text = if (uk) "Журнал" else "Журнал",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = if (isErr) StatusAlarm else StatusPaused,
@@ -570,6 +578,7 @@ private fun CncAppRoot(vm: WorkshopViewModel) {
                     onPauseWithReason = vm::pauseMachineWithReason,
                     onAdjustQty = vm::adjustCompletedQty,
                     onReloadBar = vm::reloadBarStock,
+                    onQuickEnableBar = vm::quickEnableBarStock,
                     onToggleAutoPauseBar = vm::toggleAutoPauseBar,
                     onReportDefect = vm::reportDefect,
                     onSaveMachine = vm::saveMachine,
@@ -668,6 +677,10 @@ private fun CncAppRoot(vm: WorkshopViewModel) {
                     onAssignEmployeeBrigade = vm::assignEmployeeShiftBrigade,
                     onAssignEmployeesToDate = vm::assignEmployeesToShiftForDate,
                     onCopyPreviousDay = vm::copyPreviousTimesheetDay,
+                    onSaveEmployee = vm::saveEmployee,
+                    onAutoDistributeBrigades = vm::autoDistributeEmployeesToShifts,
+                    onDeleteEntryByEmpDate = vm::deleteTimesheetEntryByEmployeeDate,
+                    onFillCycleWindow = vm::fillWindowByBrigadeCycle,
                   )
                 AppTab.SETTINGS ->
                   SettingsScreen(
@@ -708,6 +721,7 @@ private fun CncAppRoot(vm: WorkshopViewModel) {
                     onRegenerateLocalServerKey = vm::regenerateLocalServerKey,
                     onSendLocalServerQrTelegram = { vm.sendLocalServerQrToTelegram(manual = true) },
                     onSetupTelegramMenu = vm::setupTelegramBotMenu,
+                    onSendDailyDigestTelegram = vm::sendDailyShiftDigestToTelegram,
                     onLogout = vm::logout,
                   )
               }
@@ -724,7 +738,13 @@ private fun CncAppRoot(vm: WorkshopViewModel) {
       serverConfigured = config.serverUrl.isNotBlank(),
       lastSyncAt = config.lastSyncAt,
       summary = pendingSyncSummary,
+      lastPingLatencyMs = lastPingLatencyMs,
+      offlineQueueCount = offlineQueueCount,
+      offlineQueueItems = offlineQueueItems,
+      conflicts = syncConflicts,
       onSyncNow = { vm.syncNow(silent = false) },
+      onPingServer = vm::pingServer,
+      onClearConflicts = vm::clearSyncConflicts,
       onDismiss = { showSyncQueueDialog = false },
     )
   }

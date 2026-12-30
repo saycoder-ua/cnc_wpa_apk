@@ -26,6 +26,7 @@ sealed interface TelegramBotCommand {
   data object Otk : TelegramBotCommand
   data object ToolWear : TelegramBotCommand
   data object Report : TelegramBotCommand
+  data object Digest : TelegramBotCommand
   data object Kpi : TelegramBotCommand
   data class MachineInfo(val id: String) : TelegramBotCommand
   data class StartMachine(val code: String) : TelegramBotCommand
@@ -87,6 +88,7 @@ object TelegramBotFormatter {
       lowered.startsWith("/sos") -> TelegramBotCommand.Sos
       lowered.startsWith("/stock") || lowered.startsWith("/sklad") || lowered.contains("склад") -> TelegramBotCommand.Stock
       lowered.startsWith("/tool") || lowered.contains("інструмент") || lowered.contains("инструмент") -> TelegramBotCommand.ToolWear
+      lowered.startsWith("/digest") || lowered.contains("сводка") || lowered.contains("зведення") -> TelegramBotCommand.Digest
       lowered.startsWith("/report") || lowered.contains("звіт") || lowered.contains("отчёт") || lowered.contains("отчет") -> TelegramBotCommand.Report
       lowered.startsWith("/start") || lowered.startsWith("/help") || lowered.startsWith("/menu") || lowered.contains("меню") -> TelegramBotCommand.Help
       else -> TelegramBotCommand.Unknown(trimmed)
@@ -788,6 +790,186 @@ object TelegramBotFormatter {
         appendLine("──────────────────")
         appendLine("<i>${if (uk) "Надіслав" else "Отправил"}: ${escapeHtml(senderName)} · ${FormatUtils.formatDateTime(nowMillis)}</i>")
       }
+    }
+  }
+
+  /**
+   * Builds an end-of-day executive Telegram digest grouped by workshop shift brigades
+   * covering output, scrap, downtimes, open SOS, overdue OTK timers, payroll (₴),
+   * and resolved offline sync conflicts.
+   */
+  fun formatDailyShiftDigest(
+    workshopName: String,
+    dateIso: String,
+    machines: List<MachineEntity>,
+    downtimes: List<com.example.data.DowntimeEventEntity>,
+    defects: List<DefectRecordEntity>,
+    sosAlerts: List<SosAlertEntity>,
+    employees: List<com.example.data.EmployeeEntity>,
+    timesheets: List<com.example.data.TimesheetEntryEntity>,
+    inspections: List<QualityInspectionEntity>,
+    config: com.example.data.WorkshopConfig,
+    nowMillis: Long,
+    conflictsResolvedToday: Int,
+  ): String {
+    val lang = config.language
+    val uk = lang == AppLanguage.UK
+    val runningCount = machines.count { it.statusEnum == MachineStatus.RUNNING }
+    val alarmCount = machines.count { it.statusEnum == MachineStatus.ALARM }
+    val totalTarget = machines.sumOf { it.targetQty }
+    val totalDone = machines.sumOf { it.completedQty }
+    val totalScrap = defects.sumOf { it.qty }
+    val totalPlanPct = if (totalTarget > 0) ((totalDone.toDouble() / totalTarget) * 100.0).roundToInt() else 0
+    val openSos = sosAlerts.count { it.statusEnum == SosStatus.OPEN }
+    val overdueOtk =
+      QualityToleranceEngine.evaluateRunningMachinesOtk(machines, inspections, nowMillis)
+        .count { it.level == OtkTimerLevel.OVERDUE }
+
+    val dayStartMillis =
+      runCatching {
+        java.time.LocalDate.parse(dateIso)
+          .atStartOfDay(java.time.ZoneId.systemDefault())
+          .toInstant()
+          .toEpochMilli()
+      }.getOrDefault(nowMillis - 86_400_000L)
+    val dayDowntimes = downtimes.filter { it.startedAt >= dayStartMillis }
+    val downtimeMin = (dayDowntimes.sumOf { dt ->
+      if (dt.endedAt != null) dt.durationSec else ((nowMillis - dt.startedAt) / 1000L).coerceAtLeast(0L)
+    } / 60L)
+    val topReasons =
+      dayDowntimes
+        .groupingBy { it.reasonCode }
+        .eachCount()
+        .entries
+        .sortedByDescending { it.value }
+        .take(3)
+
+    val dayEntries = timesheets.filter { it.dateIso == dateIso }
+    val empById = employees.associateBy { it.id }
+    val brigadePay =
+      PayrollCalculator.calculateByBrigade(employees, dayEntries, dateIso, config)
+    val totalDayPay = brigadePay.sumOf { it.totalPay }
+
+    return buildString {
+      appendLine("📊 <b>${if (uk) "Підсумкове зведення змін" else "Итоговая сводка смен"} · $dateIso</b>")
+      appendLine("🏭 ${escapeHtml(workshopName)}")
+      appendLine("──────────────────")
+      appendLine("⚙️ ${if (uk) "Верстати" else "Станки"}: 🟢 $runningCount / ${machines.size}${if (alarmCount > 0) " · 🔴 $alarmCount" else ""}")
+      appendLine("📦 ${if (uk) "Випуск" else "Выпуск"}: <b>$totalDone / $totalTarget</b> ($totalPlanPct%) · ${if (uk) "Брак" else "Брак"}: <b>$totalScrap шт</b>")
+      appendLine("⏱ ${if (uk) "Простої за добу" else "Простои за сутки"}: <b>$downtimeMin ${if (uk) "хв" else "мин"}</b> (${dayDowntimes.size} ${if (uk) "под." else "соб."})")
+      if (topReasons.isNotEmpty()) {
+        val reasonLine =
+          topReasons.joinToString(", ") { (code, cnt) ->
+            "${escapeHtml(DowntimeCatalog.labelFor(code, lang))} ×$cnt"
+          }
+        appendLine("   ↳ $reasonLine")
+      }
+      appendLine("🚨 SOS: <b>$openSos</b> · 🧪 ${if (uk) "ОТК > 2 год" else "ОТК > 2 ч"}: <b>$overdueOtk</b>")
+      appendLine("")
+      appendLine("<b>${if (uk) "Нарахування по змінах за день" else "Начисления по сменам за день"}:</b>")
+      var anyBrigade = false
+      for (b in brigadePay) {
+        if (b.totalPay > 0.0 || b.shiftCount > 0) {
+          anyBrigade = true
+          appendLine(
+            "• <b>${escapeHtml(b.brigade.shortCode)}</b>: ${FormatUtils.formatCurrency(b.totalPay)} " +
+              "(${if (uk) "оп." else "оп."} ${FormatUtils.formatCurrency(b.operatorPay)}, " +
+              "${if (uk) "нал." else "нал."} ${FormatUtils.formatCurrency(b.setterPay)})"
+          )
+        }
+      }
+      if (!anyBrigade) {
+        appendLine("• <i>${if (uk) "Записів табеля за $dateIso немає" else "Записей табеля за $dateIso нет"}</i>")
+      }
+      appendLine("💰 ${if (uk) "Разом за день" else "Итого за день"}: <b>${FormatUtils.formatCurrency(totalDayPay)}</b>")
+      appendLine("🔄 ${if (uk) "Вирішено конфліктів синхр." else "Решено конфликтов синхр."}: <b>$conflictsResolvedToday</b>")
+      if (empById.isNotEmpty()) {
+        val onShiftCount = dayEntries.count { it.actualHours > 0.0 && empById.containsKey(it.employeeId) }
+        if (onShiftCount > 0) {
+          appendLine("👷 ${if (uk) "Співробітників у табелі" else "Сотрудников в табеле"}: <b>$onShiftCount</b>")
+        }
+      }
+    }
+  }
+
+  /**
+   * Instant server report dispatched to Telegram when a machine transitions to ALARM status
+   * either locally on the host or via LAN/PWA sync.
+   */
+  fun formatServerAlarmReport(
+    workshopName: String,
+    machine: MachineEntity,
+    downtime: com.example.data.DowntimeEventEntity?,
+    operatorName: String,
+    nowMillis: Long,
+    lang: AppLanguage,
+    sourceLabel: String = "Сервер",
+  ): String {
+    val uk = lang == AppLanguage.UK
+    val reasonText =
+      downtime?.reasonLabel?.takeIf { it.isNotBlank() }
+        ?: DowntimeCatalog.labelFor(machine.currentDowntimeReasonCode ?: 5, lang)
+    val noteText = downtime?.note?.trim().orEmpty()
+    val pct = (machine.orderProgressFraction * 100).roundToInt()
+
+    return buildString {
+      appendLine("🚨🔴 <b>${if (uk) "ТРИВОГА / ALARM НА ВЕРСТАТІ" else "ТРЕВОГА / ALARM НА СТАНКЕ"}: ${escapeHtml(machine.code)}</b>")
+      appendLine("🏭 ${escapeHtml(workshopName)} · ${escapeHtml(machine.name)}")
+      appendLine("──────────────────")
+      appendLine("⚠️ ${if (uk) "Причина" else "Причина"}: <b>${escapeHtml(reasonText)}</b>")
+      if (noteText.isNotBlank()) {
+        appendLine("📝 ${if (uk) "Коментар" else "Комментарий"}: <i>${escapeHtml(noteText)}</i>")
+      }
+      if (operatorName.isNotBlank()) {
+        appendLine("👷 ${if (uk) "Оператор" else "Оператор"}: ${escapeHtml(operatorName)}")
+      }
+      appendLine(
+        "📦 ${if (uk) "Серія" else "Серия"}: <b>${escapeHtml(machine.currentOrder.ifBlank { if (uk) "Без замовлення" else "Без заказа" })}</b> " +
+          "(${machine.completedQty}/${machine.targetQty} шт, $pct%)"
+      )
+      if (machine.barStockEnabled) {
+        val barPct = (machine.barFillFraction * 100).roundToInt()
+        appendLine(
+          "📏 ${if (uk) "Пруток" else "Пруток"} #${machine.barTotalCount}: " +
+            "${"%.0f".format(machine.barRemainingMm)}/${"%.0f".format(machine.barLengthMm)} мм ($barPct%)"
+        )
+      }
+      appendLine("📡 ${if (uk) "Джерело" else "Источник"}: ${escapeHtml(sourceLabel)} · 🕒 ${FormatUtils.formatDateTime(nowMillis)}")
+    }
+  }
+
+  /**
+   * Instant server report dispatched to Telegram when a new OPEN SOS alert arrives on the server
+   * either locally or via LAN/PWA sync.
+   */
+  fun formatServerSosReport(
+    workshopName: String,
+    alert: SosAlertEntity,
+    machine: MachineEntity?,
+    nowMillis: Long,
+    lang: AppLanguage,
+    sourceLabel: String = "Сервер",
+  ): String {
+    val uk = lang == AppLanguage.UK
+    return buildString {
+      appendLine("🚨🆘 <b>${if (uk) "МИТТЄВИЙ ВИКЛИК SOS" else "МГНОВЕННЫЙ ВЫЗОВ SOS"}: ${escapeHtml(alert.categoryEnum.localizedLabel(lang))}</b>")
+      appendLine("🏭 ${escapeHtml(workshopName)} · <b>${escapeHtml(alert.machineName)}</b>")
+      appendLine("──────────────────")
+      appendLine("👷 ${if (uk) "Викликав" else "Вызвал"}: ${escapeHtml(alert.requestedByName.ifBlank { "Оператор" })}")
+      if (alert.message.isNotBlank()) {
+        appendLine("💬 ${if (uk) "Повідомлення" else "Сообщение"}: <i>${escapeHtml(alert.message)}</i>")
+      }
+      if (machine != null) {
+        val pct = (machine.orderProgressFraction * 100).roundToInt()
+        appendLine(
+          "⚙️ ${if (uk) "Статус верстата" else "Статус станка"}: <b>${escapeHtml(machine.statusEnum.localizedLabel(lang))}</b> · " +
+            "${machine.completedQty}/${machine.targetQty} шт ($pct%)"
+        )
+        if (machine.barStockEnabled) {
+          appendLine("📏 ${if (uk) "Пруток" else "Пруток"}: ${"%.0f".format(machine.barRemainingMm)} мм (${machine.barPartsRemaining} шт)")
+        }
+      }
+      appendLine("📡 ${if (uk) "Джерело" else "Источник"}: ${escapeHtml(sourceLabel)} · 🕒 ${FormatUtils.formatDateTime(nowMillis)}")
     }
   }
 }

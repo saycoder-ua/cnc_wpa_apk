@@ -1,7 +1,8 @@
 /**
  * Conflict-free localStorage offline sync engine for CNC Plus WPA PWA.
- * Mirrors SyncMergeEngine.kt semantics 1:1 so downtimes, defects, and timesheets
- * converge commutatively (merge(A, B) === merge(B, A)) upon reconnect.
+ * Mirrors SyncMergeEngine.kt semantics 1:1 so machines, SOS alerts, downtimes,
+ * defects, and timesheets converge commutatively upon reconnect, with a persistent
+ * conflict resolution journal (`cnc_wpa_conflicts_v1`).
  */
 (function (root) {
   'use strict';
@@ -9,7 +10,9 @@
   const STATE_KEY = 'cnc_wpa_state_v1';
   const OUTBOX_KEY = 'cnc_wpa_outbox_v1';
   const META_KEY = 'cnc_wpa_meta_v1';
+  const CONFLICTS_KEY = 'cnc_wpa_conflicts_v1';
   const MAX_OUTBOX_ITEMS = 500;
+  const MAX_CONFLICTS = 150;
   const REQUEST_TIMEOUT_MS = 10000;
 
   function emptySnapshot() {
@@ -88,15 +91,84 @@
     return String(rTie || '') > String(lTie || '');
   }
 
+  function computeLiveBar(machine, nowMillis) {
+    if (!machine || !machine.barStockEnabled || (Number(machine.barLengthMm) || 0) <= 0) {
+      return { enabled: false, remainingMm: 0, totalMm: 0, pitchMm: 0, partsLeft: 0, pct: 0, remainingSec: 0 };
+    }
+    const maxLen = Math.max(1, Number(machine.barLengthMm) || 3000);
+    const pitch = Math.max(1.0, (Number(machine.partLengthMm) || 0) + (Number(machine.cutoffMm) || 0));
+    const cycleSec = Math.max(1, Number(machine.cycleTimeSec) || 60);
+    const baseRem = Math.max(0, Number(machine.barRemainingMm) || 0);
+    let consumed = 0;
+    if (machine.status === 'RUNNING' && Number(machine.lastTickMillis) > 0 && nowMillis > Number(machine.lastTickMillis)) {
+      const elapsedSec = Math.max(0, (nowMillis - Number(machine.lastTickMillis)) / 1000);
+      consumed = elapsedSec * (pitch / cycleSec);
+    }
+    const remainingMm = Math.max(0, Math.min(Math.max(maxLen, baseRem), baseRem - consumed));
+    const partsLeft = Math.max(0, Math.floor(remainingMm / pitch));
+    const pct = Math.max(0, Math.min(100, Math.round((remainingMm / maxLen) * 100)));
+    const remainingSec = Math.max(0, Math.floor((remainingMm / pitch) * cycleSec));
+    return { enabled: true, remainingMm, totalMm: maxLen, pitchMm: pitch, partsLeft, pct, remainingSec };
+  }
+
+  function computeNextStop(machine, nowMillis) {
+    const target = Math.max(0, Number(machine.targetQty) || 0);
+    const done = Math.max(0, Number(machine.completedQty) || 0);
+    const cycleSec = Math.max(1, Number(machine.cycleTimeSec) || 60);
+    const seriesPartsLeft = target > 0 ? Math.max(0, target - done) : null;
+
+    const liveBar = computeLiveBar(machine, nowMillis);
+    const barPartsLeft = liveBar.enabled ? liveBar.partsLeft : null;
+
+    let reason = 'NONE';
+    let remainingParts = 0;
+    if (barPartsLeft !== null && seriesPartsLeft !== null) {
+      if (barPartsLeft < seriesPartsLeft) {
+        reason = 'BAR_EMPTY';
+        remainingParts = barPartsLeft;
+      } else {
+        reason = 'SERIES_END';
+        remainingParts = seriesPartsLeft;
+      }
+    } else if (barPartsLeft !== null) {
+      reason = 'BAR_EMPTY';
+      remainingParts = barPartsLeft;
+    } else if (seriesPartsLeft !== null) {
+      reason = 'SERIES_END';
+      remainingParts = seriesPartsLeft;
+    }
+
+    if (reason === 'NONE') {
+      return { reason: 'NONE', remainingParts: 0, remainingSec: 0, isUrgent: false, isCritical: false };
+    }
+
+    let remainingSec;
+    if (reason === 'BAR_EMPTY' && liveBar.enabled) {
+      remainingSec = liveBar.remainingSec;
+    } else {
+      remainingSec = remainingParts * cycleSec;
+      if (machine.status === 'RUNNING' && Number(machine.lastTickMillis) > 0) {
+        const deltaSec = Math.max(0, Math.floor((nowMillis - Number(machine.lastTickMillis)) / 1000));
+        remainingSec = Math.max(0, remainingSec - deltaSec);
+      }
+    }
+
+    return {
+      reason,
+      remainingParts,
+      remainingSec,
+      isCritical: remainingSec <= 180 || remainingParts <= 2,
+      isUrgent: remainingSec <= 900 || remainingParts <= 8,
+    };
+  }
+
   function mergeSingleDowntime(local, remote) {
     const lClosed = local.endedAt !== null && local.endedAt !== undefined;
     const rClosed = remote.endedAt !== null && remote.endedAt !== undefined;
     let winner = local;
-    if (rClosed && !lClosed) {
-      winner = remote;
-    } else if (lClosed && !rClosed) {
-      winner = local;
-    } else if (lClosed && rClosed) {
+    if (rClosed && !lClosed) winner = remote;
+    else if (lClosed && !rClosed) winner = local;
+    else if (lClosed && rClosed) {
       const lEnd = Number(local.endedAt) || 0;
       const rEnd = Number(remote.endedAt) || 0;
       const lDur = Number(local.durationSec) || 0;
@@ -171,12 +243,13 @@
     return 0;
   }
 
-  function mergeLwwList(localList, remoteList, tieFn, stats) {
+  function mergeLwwList(localList, remoteList, tieFn, stats, entityType, conflicts) {
     const map = new Map();
     for (const item of localList) {
       if (item && item.id) map.set(item.id, item);
     }
     let mergedCount = 0;
+    const nowTs = Date.now();
     for (const r of remoteList) {
       if (!r || !r.id) continue;
       const l = map.get(r.id);
@@ -184,7 +257,24 @@
         map.set(r.id, r);
         mergedCount++;
       } else if (shouldAcceptRemote(l.version, l.updatedAt, r.version, r.updatedAt, tieFn(l), tieFn(r))) {
-        if (JSON.stringify(l) !== JSON.stringify(r)) stats.conflictsResolved++;
+        if (JSON.stringify(l) !== JSON.stringify(r)) {
+          stats.conflictsResolved++;
+          if (conflicts && entityType) {
+            const rule = (Number(r.updatedAt) || 0) === (Number(l.updatedAt) || 0) && (Number(r.version) || 0) === (Number(l.version) || 0)
+              ? 'TIE_BREAK' : 'LWW';
+            conflicts.push({
+              id: entityType + ':' + r.id + ':' + nowTs + '_' + stats.conflictsResolved,
+              timestamp: nowTs,
+              entityType,
+              entityId: r.code || r.id,
+              summary: entityType === 'machine'
+                ? ((r.code || r.id) + ': ' + (l.status || '') + '→' + (r.status || '') + ' · ' + (l.completedQty || 0) + '→' + (r.completedQty || 0) + ' шт')
+                : ((r.code || r.name || r.id) + ' обновлено (' + rule + ')'),
+              resolutionRule: rule,
+              winnerDeviceId: r.updatedByDeviceId || '',
+            });
+          }
+        }
         map.set(r.id, r);
         mergedCount++;
       }
@@ -218,40 +308,52 @@
       eventsAdded: 0,
       conflictsResolved: 0,
     };
+    const conflicts = [];
+    const nowTs = Date.now();
 
     const machinesRes = mergeLwwList(
       local.machines,
       remote.machines,
       (m) => (m.updatedByDeviceId || '') + '|' + (m.status || '') + '|' + (m.completedQty || 0) + '|' + (m.scrapQty || 0),
-      stats
+      stats,
+      'machine',
+      conflicts
     );
 
     const ordersRes = mergeLwwList(
       local.productionOrders,
       remote.productionOrders,
       (o) => (o.status || '') + '|' + (o.completedQty || 0) + '|' + (o.priority || 0),
-      stats
+      stats,
+      'order',
+      conflicts
     );
 
     const invRes = mergeLwwList(
       local.inventoryItems,
       remote.inventoryItems,
       (i) => (i.quantity || 0) + '|' + (i.location || '') + '|' + (i.name || ''),
-      stats
+      stats,
+      'inventory',
+      conflicts
     );
 
     const maintRes = mergeLwwList(
       local.maintenanceTasks,
       remote.maintenanceTasks,
       (m) => (m.lastDoneAt || 0) + '|' + (m.lastDoneMotoHours || 0) + '|' + (m.title || ''),
-      stats
+      stats,
+      'maintenance',
+      conflicts
     );
 
     const techRes = mergeLwwList(
       local.techCards,
       remote.techCards,
       (t) => (t.programVersion || '') + '|' + (t.isActiveVersion ? 1 : 0) + '|' + (t.partCode || ''),
-      stats
+      stats,
+      'techCard',
+      conflicts
     );
 
     // Timesheets
@@ -270,6 +372,15 @@
         if (JSON.stringify(merged) !== JSON.stringify(l)) {
           stats.timesheetsMerged++;
           stats.conflictsResolved++;
+          conflicts.push({
+            id: 'timesheet:' + r.id + ':' + nowTs + '_' + stats.conflictsResolved,
+            timestamp: nowTs,
+            entityType: 'timesheet',
+            entityId: r.id,
+            summary: (r.dateIso || '') + ' (' + (r.shiftLabel || '') + '): ' + (l.actualHours || 0) + '→' + (merged.actualHours || 0) + ' ч',
+            resolutionRule: (Number(r.updatedAt) || 0) === (Number(l.updatedAt) || 0) && (Number(r.version) || 0) === (Number(l.version) || 0) ? 'TIE_BREAK' : 'LWW',
+            winnerDeviceId: merged.updatedByDeviceId || '',
+          });
         }
         tsMap.set(r.id, merged);
       }
@@ -292,6 +403,15 @@
         if (JSON.stringify(merged) !== JSON.stringify(l)) {
           stats.downtimesMerged++;
           stats.conflictsResolved++;
+          conflicts.push({
+            id: 'downtime:' + r.id + ':' + nowTs + '_' + stats.conflictsResolved,
+            timestamp: nowTs,
+            entityType: 'downtime',
+            entityId: r.machineCode || r.id,
+            summary: (r.machineCode || '') + ' #' + (r.reasonCode || '') + ': ' + (merged.durationSec || 0) + 'с',
+            resolutionRule: l.endedAt == null && merged.endedAt != null ? 'CLOSED_WINS' : 'LONGEST_CLOSED',
+            winnerDeviceId: '',
+          });
         }
         dtMap.set(r.id, merged);
       }
@@ -314,6 +434,15 @@
         if (JSON.stringify(merged) !== JSON.stringify(l)) {
           stats.defectsMerged++;
           stats.conflictsResolved++;
+          conflicts.push({
+            id: 'defect:' + r.id + ':' + nowTs + '_' + stats.conflictsResolved,
+            timestamp: nowTs,
+            entityType: 'defect',
+            entityId: r.machineCode || r.id,
+            summary: (r.machineCode || '') + ': ' + (merged.qty || 1) + ' шт · ' + (merged.reason || ''),
+            resolutionRule: 'UUID_MERGE',
+            winnerDeviceId: '',
+          });
         }
         dfMap.set(r.id, merged);
       }
@@ -331,17 +460,27 @@
         sosMap.set(r.id, r);
         stats.eventsAdded++;
       } else if (sosRank(r.status) > sosRank(l.status)) {
-        sosMap.set(r.id, r);
         stats.conflictsResolved++;
+        conflicts.push({
+          id: 'sos:' + r.id + ':' + nowTs + '_' + stats.conflictsResolved,
+          timestamp: nowTs,
+          entityType: 'sos',
+          entityId: r.machineName || r.id,
+          summary: 'SOS ' + (r.machineName || '') + ': ' + (l.status || '') + '→' + (r.status || ''),
+          resolutionRule: 'SOS_MONOTONIC',
+          winnerDeviceId: '',
+        });
+        sosMap.set(r.id, r);
       }
     }
 
-    // Employees
     const empRes = mergeLwwList(
       local.employees,
       remote.employees,
       (e) => (e.fullName || '') + '|' + (e.role || '') + '|' + (e.shiftType || ''),
-      stats
+      stats,
+      'employee',
+      null
     );
 
     const snapshot = {
@@ -364,13 +503,13 @@
       techCards: techRes.list,
     };
 
-    return { snapshot, stats };
+    return { snapshot, stats, conflicts };
   }
 
   function createSyncStore(options) {
     const opts = options || {};
     const storage = opts.storage || (typeof window !== 'undefined' ? window.localStorage : null);
-    const fetchImpl = opts.fetchImpl || (typeof fetch !== 'undefined' ? fetch.bind(window) : null);
+    const fetchImpl = opts.fetchImpl || (typeof fetch !== 'undefined' ? fetch.bind(typeof window !== 'undefined' ? window : globalThis) : null);
 
     let syncInFlight = false;
     let backoffMs = 0;
@@ -409,6 +548,21 @@
       return safeStorageSet(storage, OUTBOX_KEY, bounded);
     }
 
+    function loadConflicts() {
+      const arr = safeStorageGet(storage, CONFLICTS_KEY, []);
+      return Array.isArray(arr) ? arr : [];
+    }
+
+    function appendConflicts(newItems) {
+      if (!Array.isArray(newItems) || newItems.length === 0) return;
+      const merged = newItems.concat(loadConflicts()).slice(0, MAX_CONFLICTS);
+      safeStorageSet(storage, CONFLICTS_KEY, merged);
+    }
+
+    function clearConflicts() {
+      safeStorageSet(storage, CONFLICTS_KEY, []);
+    }
+
     function enqueueMutation(entityType, entityId, updatedAt, version) {
       const meta = loadMeta();
       const id = entityType + ':' + entityId;
@@ -423,6 +577,24 @@
       });
       saveOutbox(list);
       return list.length;
+    }
+
+    function mutateMachine(machineId, mutator) {
+      const state = loadState();
+      const meta = loadMeta();
+      const now = Date.now();
+      const idx = state.machines.findIndex((m) => m.id === machineId || m.code === machineId);
+      if (idx < 0) return { ok: false, error: 'machine_not_found' };
+      const prev = state.machines[idx];
+      const next = Object.assign({}, prev, mutator(prev, now), {
+        updatedAt: now,
+        updatedByDeviceId: meta.deviceId,
+        version: (Number(prev.version) || 0) + 1,
+      });
+      state.machines[idx] = next;
+      const saved = saveState(state);
+      enqueueMutation('machine', next.id, now, next.version);
+      return { ok: saved.ok, machine: next, error: saved.error };
     }
 
     function recordDowntime(input) {
@@ -442,13 +614,53 @@
         operatorName: String(input.operatorName || '').trim(),
       };
       const idx = state.downtimes.findIndex((d) => d.id === entry.id);
-      if (idx >= 0) {
-        state.downtimes[idx] = mergeSingleDowntime(state.downtimes[idx], entry);
-      } else {
-        state.downtimes.unshift(entry);
+      if (idx >= 0) state.downtimes[idx] = mergeSingleDowntime(state.downtimes[idx], entry);
+      else state.downtimes.unshift(entry);
+
+      if (input.pauseMachine !== false && entry.endedAt == null) {
+        const mIdx = state.machines.findIndex((m) => m.id === entry.machineId || m.code === entry.machineCode);
+        if (mIdx >= 0) {
+          const prev = state.machines[mIdx];
+          const meta = loadMeta();
+          state.machines[mIdx] = Object.assign({}, prev, {
+            status: entry.reasonCode === 5 ? 'ALARM' : (entry.reasonCode === 1 ? 'SETUP' : 'PAUSED'),
+            currentDowntimeReasonCode: entry.reasonCode,
+            lastTickMillis: now,
+            updatedAt: now,
+            updatedByDeviceId: meta.deviceId,
+            version: (Number(prev.version) || 0) + 1,
+          });
+          enqueueMutation('machine', prev.id, now, state.machines[mIdx].version);
+        }
       }
       const saved = saveState(state);
       enqueueMutation('downtime', entry.id, now, entry.endedAt != null ? 2 : 1);
+      return { ok: saved.ok, entry, error: saved.error };
+    }
+
+    function recordSosAlert(input) {
+      const state = loadState();
+      const meta = loadMeta();
+      const now = Date.now();
+      const entry = {
+        id: input.id || randomId(),
+        machineId: input.machineId || input.machineName || 'unknown',
+        machineName: input.machineName || input.machineCode || 'ЧПУ',
+        category: String(input.category || 'SETTER'),
+        message: String(input.message || 'Вызов из PWA').trim(),
+        requestedByEmployeeId: String(input.requestedByEmployeeId || meta.deviceId),
+        requestedByName: String(input.requestedByName || 'PWA оператор').trim(),
+        createdAt: now,
+        acceptedByEmployeeId: null,
+        acceptedByName: null,
+        acceptedAt: null,
+        responseTimeSec: null,
+        resolvedAt: null,
+        status: 'OPEN',
+      };
+      state.sosAlerts.unshift(entry);
+      const saved = saveState(state);
+      enqueueMutation('sos', entry.id, now, 1);
       return { ok: saved.ok, entry, error: saved.error };
     }
 
@@ -471,11 +683,8 @@
         createdAt: Number(input.createdAt) || now,
       };
       const idx = state.defects.findIndex((d) => d.id === entry.id);
-      if (idx >= 0) {
-        state.defects[idx] = mergeSingleDefect(state.defects[idx], entry);
-      } else {
-        state.defects.unshift(entry);
-      }
+      if (idx >= 0) state.defects[idx] = mergeSingleDefect(state.defects[idx], entry);
+      else state.defects.unshift(entry);
       const saved = saveState(state);
       enqueueMutation('defect', entry.id, now, 1);
       return { ok: saved.ok, entry, error: saved.error };
@@ -543,13 +752,12 @@
           }),
           signal: controller ? controller.signal : undefined,
         });
-        if (!res.ok) {
-          throw new Error('HTTP ' + res.status);
-        }
+        if (!res.ok) throw new Error('HTTP ' + res.status);
         const payload = await res.json();
         const remote = payload && payload.state ? payload.state : payload;
         const mergedResult = mergeSnapshots(local, remote);
         saveState(mergedResult.snapshot);
+        appendConflicts(mergedResult.conflicts);
         const remaining = loadOutbox().filter((m) => (Number(m.updatedAt) || 0) > started);
         saveOutbox(remaining);
         saveMeta({ lastSyncAt: Date.now() });
@@ -557,6 +765,7 @@
         return {
           ok: true,
           stats: mergedResult.stats,
+          conflictsCount: mergedResult.conflicts.length,
           pendingCount: remaining.length,
         };
       } catch (err) {
@@ -576,17 +785,24 @@
       STATE_KEY,
       OUTBOX_KEY,
       META_KEY,
+      CONFLICTS_KEY,
       loadMeta,
       saveMeta,
       loadState,
       saveState,
       loadOutbox,
+      loadConflicts,
+      clearConflicts,
       enqueueMutation,
+      mutateMachine,
       recordDowntime,
+      recordSosAlert,
       recordDefect,
       recordTimesheet,
       syncWithServer,
       mergeSnapshots,
+      computeNextStop,
+      computeLiveBar,
     };
   }
 
@@ -594,7 +810,10 @@
     STATE_KEY,
     OUTBOX_KEY,
     META_KEY,
+    CONFLICTS_KEY,
     emptySnapshot,
+    computeNextStop,
+    computeLiveBar,
     mergeSingleDowntime,
     mergeSingleDefect,
     mergeSingleTimesheet,

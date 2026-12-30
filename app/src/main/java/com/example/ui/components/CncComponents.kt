@@ -174,14 +174,28 @@ fun BarStockGauge(
   totalMm: Double,
   partsLeft: Int,
   modifier: Modifier = Modifier,
+  partLengthMm: Double = 0.0,
+  cutoffMm: Double = 0.0,
+  remainingSec: Long = 0L,
+  isRunning: Boolean = false,
+  barNumber: Int = 1,
+  lang: com.example.data.AppLanguage = com.example.data.AppLanguage.RU,
 ) {
+  val uk = lang == com.example.data.AppLanguage.UK
   val fraction = if (totalMm <= 0.0) 0f else (remainingMm / totalMm).toFloat().coerceIn(0f, 1f)
+  val animatedFraction by androidx.compose.animation.core.animateFloatAsState(
+    targetValue = fraction,
+    animationSpec = tween(durationMillis = 450),
+    label = "barFillFraction",
+  )
   val tint =
     when {
       partsLeft <= 2 -> StatusAlarm
       fraction < 0.25f -> StatusPaused
+      isRunning -> StatusRunning
       else -> MaterialTheme.colorScheme.primary
     }
+  val stepMm = (partLengthMm + cutoffMm).coerceAtLeast(0.0)
 
   Column(modifier = modifier.fillMaxWidth()) {
     Row(
@@ -190,29 +204,80 @@ fun BarStockGauge(
       verticalAlignment = Alignment.CenterVertically,
     ) {
       Text(
-        text = "Пруток: ${"%.0f".format(remainingMm)} / ${"%.0f".format(totalMm)} мм",
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        text = "Пруток #$barNumber: ${"%.0f".format(remainingMm)} / ${"%.0f".format(totalMm)} мм",
+        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+        color = MaterialTheme.colorScheme.onSurface,
         maxLines = 1,
-        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+        overflow = TextOverflow.Ellipsis,
         modifier = Modifier.weight(1f),
       )
       Spacer(Modifier.width(6.dp))
+      val timerPrefix =
+        if (remainingSec > 0L || isRunning) {
+          "${com.example.domain.FormatUtils.formatDurationHms(remainingSec * 1000L)} · "
+        } else {
+          ""
+        }
       Text(
-        text = "≈ $partsLeft шт",
+        text = "$timerPrefix≈ $partsLeft ${if (uk) "шт" else "шт"}",
         style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold),
         color = tint,
         maxLines = 1,
       )
     }
     Spacer(Modifier.height(5.dp))
-    LinearProgressIndicator(
-      progress = { fraction },
-      modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(99.dp)),
-      color = tint,
-      trackColor = MaterialTheme.colorScheme.surfaceVariant,
-      strokeCap = StrokeCap.Round,
-    )
+    Box(
+      modifier =
+        Modifier.fillMaxWidth()
+          .height(8.dp)
+          .clip(RoundedCornerShape(99.dp))
+          .background(MaterialTheme.colorScheme.surfaceVariant),
+    ) {
+      androidx.compose.foundation.Canvas(modifier = Modifier.matchParentSize()) {
+        val w = size.width
+        val h = size.height
+        val fillW = (w * animatedFraction).coerceIn(0f, w)
+        if (fillW > 0f) {
+          drawRoundRect(
+            color = tint,
+            size = androidx.compose.ui.geometry.Size(fillW, h),
+            cornerRadius = androidx.compose.ui.geometry.CornerRadius(h / 2f, h / 2f),
+          )
+        }
+        // Subtle 25% reserve warning marker
+        val markerX = w * 0.25f
+        drawLine(
+          color = Color.White.copy(alpha = 0.45f),
+          start = androidx.compose.ui.geometry.Offset(markerX, 0f),
+          end = androidx.compose.ui.geometry.Offset(markerX, h),
+          strokeWidth = 2f,
+        )
+      }
+    }
+    if (stepMm > 0.0) {
+      Spacer(Modifier.height(4.dp))
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(
+          text =
+            if (uk) "Дет. ${"%.0f".format(partLengthMm)} + відріз ${"%.0f".format(cutoffMm)} = ${"%.0f".format(stepMm)} мм/шт"
+            else "Дет. ${"%.0f".format(partLengthMm)} + отрез ${"%.0f".format(cutoffMm)} = ${"%.0f".format(stepMm)} мм/шт",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.weight(1f),
+        )
+        Text(
+          text = "${(fraction * 100).toInt()}%",
+          style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.SemiBold),
+          color = tint,
+        )
+      }
+    }
   }
 }
 

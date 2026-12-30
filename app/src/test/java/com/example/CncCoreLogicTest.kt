@@ -1638,4 +1638,455 @@ class CncCoreLogicTest {
     assertEquals("Device A", mergedTs.note)
     assertTrue(ab.conflictsResolved >= 3)
   }
+
+  @Test
+  fun syncMergeEngine_recordsConflictJournalEntriesWithRules() {
+    val mLocal =
+      MachineEntity(
+        id = "m1",
+        code = "ЧПУ-01",
+        name = "Токарный",
+        workshop = "Цех 1",
+        machineType = "Токарный",
+        status = MachineStatus.PAUSED.name,
+        completedQty = 10,
+        updatedAt = 2000L,
+        updatedByDeviceId = "dev-a",
+        version = 1L,
+      )
+    val mRemote = mLocal.copy(status = MachineStatus.RUNNING.name, completedQty = 15, updatedByDeviceId = "dev-b")
+
+    val dtOpen =
+      DowntimeEventEntity(
+        id = "dt-conflict-1",
+        machineId = "m1",
+        machineCode = "ЧПУ-01",
+        reasonCode = 2,
+        reasonLabel = "Инструмент",
+        note = "Локальная заметка",
+        startedAt = 1000L,
+        endedAt = null,
+        durationSec = 0L,
+      )
+    val dtClosed = dtOpen.copy(endedAt = 1600L, durationSec = 600L, note = "")
+
+    val dfA =
+      DefectRecordEntity(
+        id = "df-conflict-1",
+        machineId = "m1",
+        machineCode = "ЧПУ-01",
+        partCode = "A1",
+        qty = 2,
+        reason = "Резьба",
+        note = "",
+        toolRef = "T04",
+        createdAt = 5000L,
+      )
+    val dfB = dfA.copy(note = "Удаленная заметка", toolRef = "")
+
+    val sosOpen =
+      SosAlertEntity(
+        id = "sos-1",
+        machineId = "m1",
+        machineName = "ЧПУ-01",
+        category = SosCategory.TOOL.name,
+        message = "Сломан резец",
+        requestedByEmployeeId = "emp-1",
+        requestedByName = "Иван",
+        createdAt = 3000L,
+        status = SosStatus.OPEN.name,
+      )
+    val sosResolved = sosOpen.copy(status = SosStatus.RESOLVED.name, resolvedAt = 4000L)
+
+    val report =
+      SyncMergeEngine.merge(
+        WorkshopSnapshot(
+          machines = listOf(mLocal),
+          downtimes = listOf(dtOpen),
+          defects = listOf(dfA),
+          sosAlerts = listOf(sosOpen),
+        ),
+        WorkshopSnapshot(
+          machines = listOf(mRemote),
+          downtimes = listOf(dtClosed),
+          defects = listOf(dfB),
+          sosAlerts = listOf(sosResolved),
+        ),
+      )
+
+    assertTrue(report.conflictsResolved >= 4)
+    assertEquals(report.conflictsResolved, report.conflicts.size)
+    assertTrue(report.conflicts.any { it.entityType == "machine" && it.resolutionRule == "TIE_BREAK" && it.winnerDeviceId == "dev-b" })
+    assertTrue(report.conflicts.any { it.entityType == "downtime" && it.resolutionRule == "CLOSED_WINS" })
+    assertTrue(report.conflicts.any { it.entityType == "defect" && it.resolutionRule == "UUID_MERGE" })
+    assertTrue(report.conflicts.any { it.entityType == "sos" && it.resolutionRule == "SOS_MONOTONIC" && it.entityId == "ЧПУ-01" })
+  }
+
+  @Test
+  fun telegramDailyShiftDigest_formatsShiftPayrollOtkAndParsesCommand() {
+    assertEquals(com.example.domain.TelegramBotCommand.Digest, com.example.domain.TelegramBotFormatter.parseCommand("/digest"))
+    assertEquals(com.example.domain.TelegramBotCommand.Digest, com.example.domain.TelegramBotFormatter.parseCommand("сводка"))
+
+    val dateIso = "2026-12-29"
+    val now =
+      java.time.LocalDate.parse(dateIso)
+        .atTime(20, 0)
+        .atZone(java.time.ZoneId.systemDefault())
+        .toInstant()
+        .toEpochMilli()
+
+    val empOp =
+      EmployeeEntity(
+        id = "emp-op-1",
+        fullName = "Ковалёв Андрей",
+        role = UserRole.OPERATOR.name,
+        shiftType = "Смена 1",
+        hourlyRate = 200.0,
+        pinHash = "h",
+        isActive = true,
+      )
+    val empSetter =
+      EmployeeEntity(
+        id = "emp-set-1",
+        fullName = "Лисенко Игорь",
+        role = UserRole.SETTER.name,
+        shiftType = "Смена 1",
+        hourlyRate = 250.0,
+        pinHash = "h",
+        isActive = true,
+      )
+    val m1 =
+      MachineEntity(
+        id = "m1",
+        code = "ЧПУ-01",
+        name = "Токарный 1",
+        workshop = "Цех 1",
+        machineType = "Токарный",
+        status = MachineStatus.RUNNING.name,
+        targetQty = 100,
+        completedQty = 65,
+        scrapQty = 2,
+      )
+    val dt =
+      DowntimeEventEntity(
+        id = "dt-day-1",
+        machineId = "m1",
+        machineCode = "ЧПУ-01",
+        reasonCode = 2,
+        reasonLabel = "Инструмент",
+        startedAt = now - 1_800_000L,
+        endedAt = now - 600_000L,
+        durationSec = 1200L,
+      )
+    val df =
+      DefectRecordEntity(
+        id = "df-day-1",
+        machineId = "m1",
+        machineCode = "ЧПУ-01",
+        partCode = "P-1",
+        qty = 2,
+        reason = "Размер",
+        createdAt = now - 1_000_000L,
+      )
+    val sos =
+      SosAlertEntity(
+        id = "sos-day-1",
+        machineId = "m1",
+        machineName = "ЧПУ-01",
+        category = SosCategory.QC.name,
+        message = "Проверить конус",
+        requestedByEmployeeId = "emp-op-1",
+        requestedByName = "Ковалёв Андрей",
+        createdAt = now - 900_000L,
+        status = SosStatus.OPEN.name,
+      )
+    val tsOp =
+      TimesheetEntryEntity(
+        id = "emp-op-1_$dateIso",
+        employeeId = "emp-op-1",
+        dateIso = dateIso,
+        shiftTemplateId = "d12",
+        shiftLabel = "Д12",
+        plannedHours = 12.0,
+        actualHours = 10.0,
+      )
+    val tsSet =
+      TimesheetEntryEntity(
+        id = "emp-set-1_$dateIso",
+        employeeId = "emp-set-1",
+        dateIso = dateIso,
+        shiftTemplateId = "d12",
+        shiftLabel = "Д12",
+        plannedHours = 12.0,
+        actualHours = 10.0,
+      )
+
+    val html =
+      com.example.domain.TelegramBotFormatter.formatDailyShiftDigest(
+        workshopName = "Цех ЧПУ №1",
+        dateIso = dateIso,
+        machines = listOf(m1),
+        downtimes = listOf(dt),
+        defects = listOf(df),
+        sosAlerts = listOf(sos),
+        employees = listOf(empOp, empSetter),
+        timesheets = listOf(tsOp, tsSet),
+        inspections = emptyList(),
+        config = WorkshopConfig(workshopName = "Цех ЧПУ №1", language = AppLanguage.RU),
+        nowMillis = now,
+        conflictsResolvedToday = 3,
+      )
+
+    assertTrue(html.contains("Итоговая сводка смен"))
+    assertTrue(html.contains(dateIso))
+    assertTrue(html.contains("65 / 100"))
+    assertTrue(html.contains("См.1"))
+    assertTrue(html.contains("₴"))
+    assertTrue(html.contains("Решено конфликтов синхр.: <b>3</b>"))
+    assertTrue(html.contains("ОТК > 2 ч: <b>1</b>"))
+  }
+
+  @Test
+  fun pendingSyncSummary_computesSyncedProgressFractionCorrectly() {
+    val summary =
+      PendingSyncSummary.fromData(
+        downtimes =
+          listOf(
+            DowntimeEventEntity(
+              id = "d1", machineId = "m1", machineCode = "ЧПУ-01",
+              reasonCode = 1, reasonLabel = "Переналадка", startedAt = 1000L, synced = true,
+            ),
+            DowntimeEventEntity(
+              id = "d2", machineId = "m1", machineCode = "ЧПУ-01",
+              reasonCode = 5, reasonLabel = "Поломка / ремонт", startedAt = 2000L, synced = false,
+            ),
+          ),
+        defects =
+          listOf(
+            DefectRecordEntity(
+              id = "f1", machineId = "m1", machineCode = "ЧПУ-01",
+              partCode = "A1", qty = 1, reason = "Скол", createdAt = 3000L, synced = true,
+            ),
+            DefectRecordEntity(
+              id = "f2", machineId = "m1", machineCode = "ЧПУ-01",
+              partCode = "A2", qty = 1, reason = "Резьба", createdAt = 4000L, synced = true,
+            ),
+          ),
+      )
+
+    assertEquals(4, summary.totalTracked)
+    assertEquals(1, summary.total)
+    assertEquals(0.75f, summary.syncedProgressFraction(), 0.001f)
+    // Extra outbox queue count (2 > 1) lowers visible progress to 2/4 = 0.50
+    assertEquals(0.50f, summary.syncedProgressFraction(extraPendingQueueCount = 2), 0.001f)
+  }
+
+  @Test
+  fun telegramServerAlarmAndSosReports_formatRichHtmlAlerts() {
+    val machine =
+      MachineEntity(
+        id = "m1",
+        code = "ЧПУ-03",
+        name = "Фрезер Haas",
+        workshop = "Цех 1",
+        machineType = "Фрезерный",
+        status = MachineStatus.ALARM.name,
+        currentOrder = "З-420",
+        targetQty = 200,
+        completedQty = 120,
+        barStockEnabled = true,
+        barLengthMm = 3000.0,
+        barRemainingMm = 1500.0,
+        barTotalCount = 4,
+        currentDowntimeReasonCode = 5,
+      )
+    val downtime =
+      DowntimeEventEntity(
+        id = "dt-alarm",
+        machineId = "m1",
+        machineCode = "ЧПУ-03",
+        reasonCode = 5,
+        reasonLabel = "Поломка / ремонт",
+        note = "Ошибка привода оси X",
+        startedAt = 10_000L,
+      )
+    val alarmHtml =
+      com.example.domain.TelegramBotFormatter.formatServerAlarmReport(
+        workshopName = "Цех ЧПУ №1",
+        machine = machine,
+        downtime = downtime,
+        operatorName = "Петренко Максим",
+        nowMillis = 20_000L,
+        lang = AppLanguage.RU,
+        sourceLabel = "LAN / PWA клиент",
+      )
+    assertTrue(alarmHtml.contains("ТРЕВОГА / ALARM НА СТАНКЕ"))
+    assertTrue(alarmHtml.contains("ЧПУ-03"))
+    assertTrue(alarmHtml.contains("Ошибка привода оси X"))
+    assertTrue(alarmHtml.contains("120/200 шт"))
+    assertTrue(alarmHtml.contains("LAN / PWA клиент"))
+
+    val sos =
+      SosAlertEntity(
+        id = "sos-99",
+        machineId = "m1",
+        machineName = "ЧПУ-03 · Фрезер Haas",
+        category = SosCategory.TOOL.name,
+        message = "Срочно нужен сверло 8.5 мм",
+        requestedByEmployeeId = "emp-op-2",
+        requestedByName = "Петренко Максим",
+        createdAt = 21_000L,
+        status = SosStatus.OPEN.name,
+      )
+    val sosHtml =
+      com.example.domain.TelegramBotFormatter.formatServerSosReport(
+        workshopName = "Цех ЧПУ №1",
+        alert = sos,
+        machine = machine,
+        nowMillis = 22_000L,
+        lang = AppLanguage.RU,
+        sourceLabel = "LAN / PWA клиент",
+      )
+    assertTrue(sosHtml.contains("МГНОВЕННЫЙ ВЫЗОВ SOS"))
+    assertTrue(sosHtml.contains("ЧПУ-03 · Фрезер Haas"))
+    assertTrue(sosHtml.contains("Срочно нужен сверло 8.5 мм"))
+    assertTrue(sosHtml.contains("Петренко Максим"))
+    assertTrue(sosHtml.contains("LAN / PWA клиент"))
+  }
+
+  @Test
+  fun machineEntity_liveBarConsumption_derivesRemainingMmAndCountdownFromPartLength() {
+    val t0 = 5_000_000L
+    // partLength = 57mm + cutoff = 3mm => 60mm/part at 60s/part => 1.0 mm/sec
+    val running =
+      MachineEntity(
+        id = "m-bar-live",
+        code = "ЧПУ-01",
+        name = "Haas ST-20Y",
+        machineType = "Токарный",
+        status = MachineStatus.RUNNING.name,
+        targetQty = 200,
+        completedQty = 10,
+        cycleTimeSec = 60,
+        lastTickMillis = t0,
+        barStockEnabled = true,
+        barLengthMm = 3000.0,
+        partLengthMm = 57.0,
+        cutoffMm = 3.0,
+        barRemainingMm = 600.0,
+      )
+    assertEquals(600.0, running.liveBarRemainingMm(t0), 0.01)
+    assertEquals(10, running.liveBarPartsRemaining(t0))
+    assertEquals(600L, running.liveBarRemainingSec(t0))
+    assertEquals(0.20f, running.liveBarFillFraction(t0), 0.001f)
+
+    // After 90 seconds running => 90mm consumed => 510mm left => 8 whole parts => 510s remaining
+    val t90 = t0 + 90_000L
+    assertEquals(510.0, running.liveBarRemainingMm(t90), 0.01)
+    assertEquals(8, running.liveBarPartsRemaining(t90))
+    assertEquals(510L, running.liveBarRemainingSec(t90))
+    assertEquals(0.17f, running.liveBarFillFraction(t90), 0.001f)
+
+    val stopAt90 = com.example.domain.PlanningAndMaintenanceEngine.computeNextStop(running, t90)
+    assertEquals(com.example.domain.NextStopReason.BAR_EMPTY, stopAt90.reason)
+    assertEquals(8, stopAt90.remainingParts)
+    assertEquals(510L, stopAt90.remainingSec)
+
+    // When paused, bar consumption stops advancing with time
+    val paused = running.copy(status = MachineStatus.PAUSED.name)
+    assertEquals(600.0, paused.liveBarRemainingMm(t90), 0.01)
+    assertEquals(600L, paused.liveBarRemainingSec(t90))
+  }
+
+  @Test
+  fun shiftScheduleHelper_computeBalancedBrigadeAssignments_distributesAllStaffEvenly() {
+    val staff =
+      listOf(
+        EmployeeEntity("a1", "Админ", UserRole.ADMIN.name, "h", 900.0, "BRIGADE_1"),
+        EmployeeEntity("s1", "Кладовщик", UserRole.STOREKEEPER.name, "h", 650.0, "SHIFT_12H"),
+        EmployeeEntity("o1", "Оператор 1", UserRole.OPERATOR.name, "h", 680.0, "SHIFT_12_DAY"),
+        EmployeeEntity("o2", "Оператор 2", UserRole.OPERATOR.name, "h", 680.0, "BRIGADE_1"),
+        EmployeeEntity("o3", "Оператор 3", UserRole.OPERATOR.name, "h", 680.0, "BRIGADE_1"),
+        EmployeeEntity("o4", "Оператор 4", UserRole.OPERATOR.name, "h", 680.0, "BRIGADE_1"),
+        EmployeeEntity("q1", "ОТК 1", UserRole.QC_INSPECTOR.name, "h", 740.0, "SHIFT_5_2"),
+        EmployeeEntity("q2", "ОТК 2", UserRole.QC_INSPECTOR.name, "h", 740.0, ""),
+        EmployeeEntity("n1", "Наладчик 1", UserRole.SETTER.name, "h", 820.0, "2/2"),
+        EmployeeEntity("n2", "Наладчик 2", UserRole.SETTER.name, "h", 820.0, "2/2"),
+      )
+
+    // Force rebalance puts office roles on SHIFT_5_2 and spreads shop-floor roles across brigades 1..4
+    val updates =
+      com.example.domain.ShiftScheduleHelper.computeBalancedBrigadeAssignments(
+        employees = staff,
+        forceRebalance = true,
+        nowMillis = 1234L,
+      )
+    val merged = staff.map { orig -> updates.firstOrNull { it.id == orig.id } ?: orig }.associateBy { it.id }
+    assertEquals("SHIFT_5_2", merged["a1"]?.shiftType)
+    assertEquals("SHIFT_5_2", merged["s1"]?.shiftType)
+
+    val opBrigades = listOf("o1", "o2", "o3", "o4").map { merged[it]?.shiftType }
+    assertEquals(4, opBrigades.toSet().size)
+    assertTrue(opBrigades.all { it in setOf("BRIGADE_1", "BRIGADE_2", "BRIGADE_3", "BRIGADE_4") })
+    assertTrue(merged["q1"]?.shiftType != merged["q2"]?.shiftType)
+    assertTrue(merged["n1"]?.shiftType != merged["n2"]?.shiftType)
+  }
+
+  @Test
+  fun payrollCalculator_fourShiftDateRange_filtersOperatorsAndSettersAcrossBrigades() {
+    val employees =
+      listOf(
+        EmployeeEntity("op1", "Оператор Б1", UserRole.OPERATOR.name, "h", 600.0, "BRIGADE_1"),
+        EmployeeEntity("set1", "Наладчик Б1", UserRole.SETTER.name, "h", 800.0, "BRIGADE_1"),
+        EmployeeEntity("qc1", "ОТК Б1", UserRole.QC_INSPECTOR.name, "h", 750.0, "BRIGADE_1"),
+        EmployeeEntity("op2", "Оператор Б2", UserRole.OPERATOR.name, "h", 700.0, "BRIGADE_2"),
+        EmployeeEntity("set4", "Наладчик Б4", UserRole.SETTER.name, "h", 850.0, "BRIGADE_4"),
+        EmployeeEntity("adm", "Админ 5/2", UserRole.ADMIN.name, "h", 950.0, "SHIFT_5_2"),
+      )
+    val cfg = WorkshopConfig(overtimeMultiplier = 1.5, nightShiftBonusPct = 20)
+    val entries =
+      listOf(
+        // Inside 2026-12-01..2026-12-10
+        TimesheetEntryEntity("e1", "op1", "2026-12-02", "s1", "Д12", 11.5, 11.5, 0.0, 0.0, 1.0, 500.0, 0.0),
+        TimesheetEntryEntity("e2", "set1", "2026-12-03", "s2", "Н12", 11.5, 12.5, 1.0, 8.0, 1.0, 0.0, 0.0),
+        TimesheetEntryEntity("e3", "qc1", "2026-12-02", "s1", "Д12", 11.5, 11.5, 0.0, 0.0, 1.0, 0.0, 0.0),
+        TimesheetEntryEntity("e4", "op2", "2026-12-05", "s1", "Д12", 11.5, 10.0, 0.0, 0.0, 1.0, 0.0, 0.0),
+        // Outside date filter (2026-12-20)
+        TimesheetEntryEntity("e5", "op2", "2026-12-20", "s1", "Д12", 11.5, 10.0, 0.0, 0.0, 1.0, 0.0, 0.0),
+        TimesheetEntryEntity("e6", "set4", "2026-12-08", "s1", "Д12", 11.5, 10.0, 0.0, 0.0, 1.0, 0.0, 0.0),
+        TimesheetEntryEntity("e7", "adm", "2026-12-02", "s5", "5/2", 8.0, 8.0, 0.0, 0.0, 1.0, 0.0, 0.0),
+      )
+
+    val report =
+      com.example.domain.PayrollCalculator.calculateFourShiftPayrollByDateRange(
+        employees = employees,
+        entries = entries,
+        startDateIso = "2026-12-01",
+        endDateIso = "2026-12-10",
+        config = cfg,
+      )
+
+    assertEquals(4, report.rows.size)
+    val b1 = report.rows[0]
+    assertEquals(com.example.domain.ShiftBrigade.BRIGADE_1, b1.brigade)
+    // Only op1 (not qc1!) counted for operators: 11.5 * 600 + 500 = 7400
+    assertEquals(1, b1.operatorCount)
+    assertEquals(7400.0, b1.operatorTotalPay, 0.01)
+    // set1: base 11.5 * 800 = 9200, ot 1 * 800 * 1.5 = 1200, night 8 * 800 * 0.2 = 1280 => 11680
+    assertEquals(1, b1.setterCount)
+    assertEquals(9200.0, b1.setterBasePay, 0.01)
+    assertEquals(1280.0, b1.setterNightPay, 0.01)
+    assertEquals(1200.0, b1.setterOvertimeAndBonusPay, 0.01)
+    assertEquals(11680.0, b1.setterTotalPay, 0.01)
+
+    // b2 should exclude 2026-12-20 entry => 10 * 700 = 7000
+    val b2 = report.rows[1]
+    assertEquals(7000.0, b2.operatorTotalPay, 0.01)
+    assertEquals(0.0, report.rows[2].totalPay, 0.01)
+    // b4 setter: 10 * 850 = 8500
+    assertEquals(8500.0, report.rows[3].setterTotalPay, 0.01)
+    // Admin 5/2 is excluded from the 4-shift operator/setter report
+    assertEquals(14400.0, report.totalOperatorPay, 0.01)
+    assertEquals(20180.0, report.totalSetterPay, 0.01)
+  }
 }

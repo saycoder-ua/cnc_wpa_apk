@@ -57,6 +57,10 @@ enum class ShiftBrigade(
 
   companion object {
     val rotatingBrigades: List<ShiftBrigade> = listOf(BRIGADE_1, BRIGADE_2, BRIGADE_3, BRIGADE_4)
+    private val canonicalCodes: Set<String> = entries.map { it.code }.toSet()
+
+    fun isCanonicalCode(raw: String?): Boolean =
+      raw?.trim()?.uppercase() in canonicalCodes
 
     fun fromCode(raw: String?): ShiftBrigade =
       when (raw?.trim()?.uppercase()) {
@@ -321,6 +325,91 @@ object ShiftScheduleHelper {
     anchorDate: LocalDate = DEFAULT_CYCLE_ANCHOR,
   ): List<EmployeeEntity> =
     employees.filter { isEmployeeOnShift(it, timesheets, currentShift, anchorDate) }
+
+  /**
+   * Distributes employees across the 4 rotating brigades (2 operators, 1 QC, 1 setter per brigade)
+   * and the 5th 5/2 shift (Admin, Storekeeper, Accountant).
+   *
+   * When [forceRebalance] is false, employees already assigned to an appropriate canonical shift
+   * keep their shift while legacy/unassigned staff are placed into the least-loaded brigade for their role.
+   * When [forceRebalance] is true, all staff are balanced evenly across brigades 1..4 and 5/2.
+   */
+  fun computeBalancedBrigadeAssignments(
+    employees: List<EmployeeEntity>,
+    forceRebalance: Boolean = false,
+    nowMillis: Long = System.currentTimeMillis(),
+  ): List<EmployeeEntity> {
+    if (employees.isEmpty()) return emptyList()
+
+    val rotatingCountsByBrigade = ShiftBrigade.rotatingBrigades.associateWith { 0 }.toMutableMap()
+    val roleCountsByBrigade =
+      ShiftBrigade.rotatingBrigades.associateWith { mutableMapOf<com.example.data.UserRole, Int>() }
+
+    fun recordAssignment(brigade: ShiftBrigade, role: com.example.data.UserRole) {
+      if (!brigade.isRotating) return
+      rotatingCountsByBrigade[brigade] = (rotatingCountsByBrigade[brigade] ?: 0) + 1
+      val roleMap = roleCountsByBrigade[brigade] ?: return
+      roleMap[role] = (roleMap[role] ?: 0) + 1
+    }
+
+    val fixed = mutableMapOf<String, ShiftBrigade>()
+    val toPlace = mutableListOf<EmployeeEntity>()
+
+    employees.forEach { emp ->
+      val isOfficeRole =
+        emp.roleEnum == com.example.data.UserRole.ADMIN ||
+          emp.roleEnum == com.example.data.UserRole.STOREKEEPER ||
+          emp.roleEnum == com.example.data.UserRole.ACCOUNTANT
+      if (isOfficeRole) {
+        fixed[emp.id] = ShiftBrigade.SHIFT_5_2
+      } else if (!forceRebalance && ShiftBrigade.isCanonicalCode(emp.shiftType)) {
+        val current = ShiftBrigade.fromCode(emp.shiftType)
+        if (current.isRotating) {
+          fixed[emp.id] = current
+          recordAssignment(current, emp.roleEnum)
+        } else {
+          toPlace += emp
+        }
+      } else {
+        toPlace += emp
+      }
+    }
+
+    // Place remaining shop-floor staff (preferring keeping existing rotating brigade first when rebalancing)
+    val sortedToPlace =
+      toPlace.sortedWith(
+        compareBy<EmployeeEntity>({ it.roleEnum.ordinal }, {
+          val cur = ShiftBrigade.fromCode(it.shiftType)
+          if (ShiftBrigade.isCanonicalCode(it.shiftType) && cur.isRotating) cur.brigadeNumber else 99
+        }, { it.fullName })
+      )
+
+    sortedToPlace.forEach { emp ->
+      val chosen =
+        ShiftBrigade.rotatingBrigades.minWith(
+          compareBy<ShiftBrigade>(
+            { roleCountsByBrigade[it]?.get(emp.roleEnum) ?: 0 },
+            { rotatingCountsByBrigade[it] ?: 0 },
+            {
+              val cur = ShiftBrigade.fromCode(emp.shiftType)
+              if (ShiftBrigade.isCanonicalCode(emp.shiftType) && cur == it) 0 else 1
+            },
+            { it.brigadeNumber },
+          )
+        )
+      fixed[emp.id] = chosen
+      recordAssignment(chosen, emp.roleEnum)
+    }
+
+    return employees.mapNotNull { emp ->
+      val target = fixed[emp.id] ?: return@mapNotNull null
+      if (emp.shiftType != target.code) {
+        emp.copy(shiftType = target.code, updatedAt = nowMillis)
+      } else {
+        null
+      }
+    }
+  }
 }
 
 data class CurrentWorkshopShift(

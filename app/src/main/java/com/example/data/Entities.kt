@@ -58,6 +58,49 @@ data class MachineEntity(
   val orderProgressFraction: Float
     get() = if (targetQty <= 0) 0f else (completedQty.toFloat() / targetQty.toFloat()).coerceIn(0f, 1f)
 
+  /**
+   * Bar consumption speed in mm/sec derived from (partLengthMm + cutoffMm) / cycleTimeSec.
+   */
+  fun barConsumptionRateMmPerSec(): Double {
+    if (!barStockEnabled || barLengthMm <= 0.0) return 0.0
+    return stepPerPartMm / cycleTimeSec.coerceAtLeast(1).toDouble()
+  }
+
+  private fun liveElapsedDeltaSec(nowMillis: Long): Double {
+    return if (statusEnum == MachineStatus.RUNNING && lastTickMillis > 0L && nowMillis > lastTickMillis) {
+      ((nowMillis - lastTickMillis) / 1000.0).coerceAtLeast(0.0)
+    } else {
+      0.0
+    }
+  }
+
+  fun liveBarConsumedMm(nowMillis: Long): Double {
+    if (!barStockEnabled || barLengthMm <= 0.0) return 0.0
+    return liveElapsedDeltaSec(nowMillis) * barConsumptionRateMmPerSec()
+  }
+
+  fun liveBarRemainingMm(nowMillis: Long): Double {
+    if (!barStockEnabled) return 0.0
+    val maxBound = barLengthMm.coerceAtLeast(barRemainingMm)
+    return (barRemainingMm - liveBarConsumedMm(nowMillis)).coerceIn(0.0, maxBound)
+  }
+
+  fun liveBarPartsRemaining(nowMillis: Long): Int {
+    if (!barStockEnabled) return 0
+    return floor(liveBarRemainingMm(nowMillis) / stepPerPartMm).toInt().coerceAtLeast(0)
+  }
+
+  fun liveBarFillFraction(nowMillis: Long): Float {
+    if (!barStockEnabled || barLengthMm <= 0.0) return 0f
+    return (liveBarRemainingMm(nowMillis) / barLengthMm).toFloat().coerceIn(0f, 1f)
+  }
+
+  fun liveBarRemainingSec(nowMillis: Long): Long {
+    if (!barStockEnabled || barLengthMm <= 0.0) return 0L
+    val remMm = liveBarRemainingMm(nowMillis)
+    return floor((remMm / stepPerPartMm) * cycleTimeSec.coerceAtLeast(1).toDouble()).toLong().coerceAtLeast(0L)
+  }
+
   fun currentElapsedRunMillis(nowMillis: Long): Long {
     return if (statusEnum == MachineStatus.RUNNING && lastTickMillis > 0L && nowMillis > lastTickMillis) {
       elapsedRunMillis + (nowMillis - lastTickMillis)

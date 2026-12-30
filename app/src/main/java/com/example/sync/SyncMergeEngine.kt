@@ -55,6 +55,7 @@ data class MergeReport(
   val downtimesMerged: Int = 0,
   val defectsMerged: Int = 0,
   val conflictsResolved: Int = 0,
+  val conflicts: List<SyncConflictRecord> = emptyList(),
 )
 
 data class PendingSyncSummary(
@@ -71,6 +72,7 @@ data class PendingSyncSummary(
   val maintenanceTasks: Int = 0,
   val techCards: Int = 0,
   val auditLogs: Int = 0,
+  val totalTracked: Int = 0,
 ) {
   val total: Int
     get() =
@@ -87,6 +89,14 @@ data class PendingSyncSummary(
         maintenanceTasks +
         techCards +
         auditLogs
+
+  fun syncedProgressFraction(extraPendingQueueCount: Int = 0): Float {
+    val effectivePending = maxOf(total, extraPendingQueueCount)
+    if (effectivePending <= 0) return 1f
+    val denominator = maxOf(totalTracked, effectivePending)
+    if (denominator <= 0) return 0f
+    return ((denominator - effectivePending).toFloat() / denominator.toFloat()).coerceIn(0f, 1f)
+  }
 
   companion object {
     fun fromData(
@@ -118,6 +128,20 @@ data class PendingSyncSummary(
         maintenanceTasks = maintenanceTasks.count { !it.synced },
         techCards = techCards.count { !it.synced },
         auditLogs = auditLogs.count { !it.synced },
+        totalTracked =
+          downtimes.size +
+            defects.size +
+            sosAlerts.size +
+            timesheets.size +
+            productionOrders.size +
+            shiftHandovers.size +
+            inventoryItems.size +
+            inventoryMovements.size +
+            shiftChecklists.size +
+            qualityInspections.size +
+            maintenanceTasks.size +
+            techCards.size +
+            auditLogs.size,
       )
   }
 }
@@ -136,6 +160,21 @@ data class PendingSyncSummary(
 object SyncMergeEngine {
   fun merge(local: WorkshopSnapshot, remote: WorkshopSnapshot): MergeReport {
     var conflictsResolved = 0
+    val nowTs = System.currentTimeMillis()
+    val conflictRecords = mutableListOf<SyncConflictRecord>()
+    fun logConflict(type: String, id: String, summary: String, winnerDevice: String, rule: String) {
+      conflictsResolved++
+      conflictRecords +=
+        SyncConflictRecord(
+          id = "${type}:${id}:${rule}:${nowTs}_${conflictsResolved}",
+          timestamp = nowTs,
+          entityType = type,
+          entityId = id,
+          summary = summary,
+          winnerDeviceId = winnerDevice,
+          resolutionRule = rule,
+        )
+    }
 
     var machinesChanged = 0
     val machineMap = local.machines.associateBy { it.id }.toMutableMap()
@@ -154,7 +193,15 @@ object SyncMergeEngine {
           "${r.updatedByDeviceId}|${r.status}|${r.completedQty}|${r.scrapQty}",
         )
       ) {
-        if (l.version != r.version || l.updatedAt != r.updatedAt || l != r) conflictsResolved++
+        if (l.version != r.version || l.updatedAt != r.updatedAt || l != r) {
+          logConflict(
+            type = "machine",
+            id = r.code.ifBlank { r.id },
+            summary = "${r.code}: ${l.status}→${r.status} · ${l.completedQty}→${r.completedQty} шт",
+            winnerDevice = r.updatedByDeviceId,
+            rule = if (r.updatedAt == l.updatedAt && r.version == l.version) "TIE_BREAK" else "LWW",
+          )
+        }
         machineMap[r.id] = r
         machinesChanged++
       }
@@ -170,9 +217,15 @@ object SyncMergeEngine {
       } else {
         val merged = mergeSingleTimesheet(l, r)
         if (merged != l.copy(synced = true)) {
+          logConflict(
+            type = "timesheet",
+            id = r.id,
+            summary = "${r.dateIso} (${r.shiftLabel}): ${l.actualHours}→${merged.actualHours} ч",
+            winnerDevice = merged.updatedByDeviceId,
+            rule = if (r.updatedAt == l.updatedAt && r.version == l.version) "TIE_BREAK" else "LWW",
+          )
           timesheetMap[r.id] = merged
           timesheetsChanged++
-          conflictsResolved++
         } else {
           timesheetMap[r.id] = merged
         }
@@ -192,8 +245,16 @@ object SyncMergeEngine {
         val merged = mergeSingleDowntime(l, r)
         val normalizedLocal = l.copy(synced = true)
         if (merged != normalizedLocal) {
+          val dtRule =
+            if (l.endedAt == null && merged.endedAt != null) "CLOSED_WINS" else "LONGEST_CLOSED"
+          logConflict(
+            type = "downtime",
+            id = r.machineCode.ifBlank { r.id },
+            summary = "${r.machineCode} #${r.reasonCode}: ${merged.durationSec}с${if (merged.note.isNotBlank()) " (${merged.note.take(24)})" else ""}",
+            winnerDevice = "",
+            rule = dtRule,
+          )
           downtimesMerged++
-          conflictsResolved++
         }
         downtimeMap[r.id] = merged
       }
@@ -211,8 +272,14 @@ object SyncMergeEngine {
         val merged = mergeSingleDefect(l, r)
         val normalizedLocal = l.copy(synced = true)
         if (merged != normalizedLocal) {
+          logConflict(
+            type = "defect",
+            id = r.machineCode.ifBlank { r.id },
+            summary = "${r.machineCode}: ${merged.qty} шт · ${merged.reason.take(24)}",
+            winnerDevice = "",
+            rule = "UUID_MERGE",
+          )
           defectsMerged++
-          conflictsResolved++
         }
         defectMap[r.id] = merged
       }
@@ -225,8 +292,14 @@ object SyncMergeEngine {
         sosMap[r.id] = r.copy(synced = true)
         eventsAdded++
       } else if (sosRank(r.statusEnum) > sosRank(l.statusEnum)) {
+        logConflict(
+          type = "sos",
+          id = r.machineName.ifBlank { r.id },
+          summary = "SOS ${r.machineName}: ${l.status}→${r.status}",
+          winnerDevice = "",
+          rule = "SOS_MONOTONIC",
+        )
         sosMap[r.id] = r.copy(synced = true)
-        conflictsResolved++
       } else if (sosRank(r.statusEnum) == sosRank(l.statusEnum)) {
         val winner =
           if (
@@ -255,7 +328,9 @@ object SyncMergeEngine {
             "${r.fullName}|${r.role}|${r.shiftType}",
           )
       ) {
-        if (l != null && l != r) conflictsResolved++
+        if (l != null && l != r) {
+          logConflict("employee", r.fullName.ifBlank { r.id }, "${r.fullName}: ${r.shiftType}", "", "LWW")
+        }
         employeeMap[r.id] = r
       }
     }
@@ -437,6 +512,7 @@ object SyncMergeEngine {
       downtimesMerged = downtimesMerged,
       defectsMerged = defectsMerged,
       conflictsResolved = conflictsResolved,
+      conflicts = conflictRecords,
     )
   }
 

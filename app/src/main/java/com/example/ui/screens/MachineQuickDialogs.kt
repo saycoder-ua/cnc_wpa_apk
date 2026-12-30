@@ -537,9 +537,17 @@ fun SyncQueueDialog(
   summary: PendingSyncSummary,
   onSyncNow: () -> Unit,
   onDismiss: () -> Unit,
+  lastPingLatencyMs: Long? = null,
+  offlineQueueCount: Int = 0,
+  offlineQueueItems: List<com.example.sync.OfflineMutation> = emptyList(),
+  conflicts: List<com.example.sync.SyncConflictRecord> = emptyList(),
+  onPingServer: (() -> Unit)? = null,
+  onClearConflicts: (() -> Unit)? = null,
 ) {
   val s = LocalStrings.current
   val uk = s.lang == AppLanguage.UK
+  var activeTab by remember { mutableStateOf(0) } // 0 = Status/Queue, 1 = Conflicts
+
   val (statusLabel, statusColor, icon) =
     when (syncState) {
       SyncStateKind.SYNCED -> Triple(
@@ -570,15 +578,31 @@ fun SyncQueueDialog(
       Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Icon(icon, contentDescription = null, tint = statusColor, modifier = Modifier.size(22.dp))
         Text(
-          text = if (uk) "Черга синхронізації" else "Очередь синхронизации",
+          text = if (uk) "Синхронізація та конфлікти" else "Синхронизация и конфликты",
           style = MaterialTheme.typography.titleMedium,
           fontWeight = FontWeight.SemiBold,
         )
       }
     },
     text = {
-      Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        StatusPill(label = statusLabel, color = statusColor, backgroundColor = statusColor.copy(alpha = 0.14f))
+      Column(
+        modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          StatusPill(label = statusLabel, color = statusColor, backgroundColor = statusColor.copy(alpha = 0.14f))
+          if (lastPingLatencyMs != null) {
+            Text(
+              text = "${lastPingLatencyMs} ms",
+              style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold),
+              color = if (lastPingLatencyMs < 500) StatusRunning else StatusPaused,
+            )
+          }
+        }
         Text(
           text =
             if (lastSyncAt > 0L) {
@@ -590,35 +614,269 @@ fun SyncQueueDialog(
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-        SyncQueueRow(if (uk) "Усього в черзі" else "Всего в очереди", summary.total, highlight = summary.total > 0)
-        if (summary.downtimes > 0) SyncQueueRow(if (uk) "Простої" else "Простои", summary.downtimes)
-        if (summary.defects > 0) SyncQueueRow(if (uk) "Брак" else "Брак", summary.defects)
-        if (summary.sosAlerts > 0) SyncQueueRow("SOS", summary.sosAlerts)
-        if (summary.timesheets > 0) SyncQueueRow(if (uk) "Табель" else "Табель", summary.timesheets)
-        if (summary.productionOrders > 0) SyncQueueRow(if (uk) "Замовлення" else "Заказы", summary.productionOrders)
-        if (summary.shiftHandovers > 0) SyncQueueRow(if (uk) "Здачі змін" else "Сдачи смен", summary.shiftHandovers)
-        if (summary.inventoryItems > 0) SyncQueueRow(if (uk) "Склад (позиції)" else "Склад (позиции)", summary.inventoryItems)
-        if (summary.inventoryMovements > 0) SyncQueueRow(if (uk) "Склад (рух)" else "Склад (движения)", summary.inventoryMovements)
-        if (summary.shiftChecklists > 0) SyncQueueRow(if (uk) "Чек-листи" else "Чек-листы", summary.shiftChecklists)
-        if (summary.maintenanceTasks > 0) SyncQueueRow(if (uk) "Регламенти ТО" else "Регламенты ТО", summary.maintenanceTasks)
-        if (summary.techCards > 0) SyncQueueRow(if (uk) "Техкарти" else "Техкарты", summary.techCards)
-        if (summary.auditLogs > 0) SyncQueueRow(if (uk) "Аудит" else "Аудит", summary.auditLogs)
-        if (summary.total == 0) {
-          Text(
-            text = if (uk) "Усі записи локально позначені як синхронізовані." else "Все записи локально отмечены как синхронизированные.",
-            style = MaterialTheme.typography.bodySmall,
-            color = StatusRunning,
+
+        // Switch between Queue and Conflict Journal
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          FilterChip(
+            selected = activeTab == 0,
+            onClick = { activeTab = 0 },
+            label = {
+              Text(
+                if (uk) "Черга (${maxOf(summary.total, offlineQueueCount)})"
+                else "Очередь (${maxOf(summary.total, offlineQueueCount)})",
+                maxLines = 1,
+              )
+            },
+            modifier = Modifier.weight(1f).testTag("sync_tab_queue"),
+          )
+          FilterChip(
+            selected = activeTab == 1,
+            onClick = { activeTab = 1 },
+            label = {
+              Text(
+                if (uk) "Конфлікти (${conflicts.size})"
+                else "Конфликты (${conflicts.size})",
+                maxLines = 1,
+              )
+            },
+            modifier = Modifier.weight(1f).testTag("sync_tab_conflicts"),
           )
         }
-        if (!serverConfigured) {
-          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Icon(Icons.Outlined.WarningAmber, contentDescription = null, tint = StatusPaused, modifier = Modifier.size(16.dp))
+
+        HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+
+        if (activeTab == 0) {
+          val pendingDisplay = maxOf(summary.total, offlineQueueCount)
+          val denominator = maxOf(summary.totalTracked, pendingDisplay)
+          val syncedCount = (denominator - pendingDisplay).coerceAtLeast(0)
+          val progressFraction = summary.syncedProgressFraction(offlineQueueCount)
+          val progressPct = (progressFraction * 100f).toInt().coerceIn(0, 100)
+
+          Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier.fillMaxWidth().testTag("sync_progress_card"),
+          ) {
+            Column(
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+              verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text(
+                  text =
+                    if (syncState == SyncStateKind.SYNCING) {
+                      if (uk) "Відправка оффлайн-записів…" else "Отправка оффлайн-записей…"
+                    } else {
+                      if (uk) "Прогрес синхронізації" else "Прогресс синхронизации"
+                    },
+                  style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                )
+                Text(
+                  text = if (denominator > 0) "$syncedCount/$denominator ($progressPct%)" else "100%",
+                  style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold),
+                  color = if (pendingDisplay == 0) StatusRunning else StatusPaused,
+                )
+              }
+              if (syncState == SyncStateKind.SYNCING) {
+                LinearProgressIndicator(
+                  modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)).testTag("sync_progress_bar"),
+                  color = MaterialTheme.colorScheme.primary,
+                  trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                  strokeCap = StrokeCap.Round,
+                )
+              } else {
+                LinearProgressIndicator(
+                  progress = { progressFraction },
+                  modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)).testTag("sync_progress_bar"),
+                  color = if (pendingDisplay == 0) StatusRunning else StatusPaused,
+                  trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                  strokeCap = StrokeCap.Round,
+                )
+              }
+              Text(
+                text =
+                  if (pendingDisplay == 0) {
+                    if (uk) "Черга порожня — усі оффлайн-записи синхронізовано"
+                    else "Очередь пуста — все оффлайн-записи синхронизированы"
+                  } else {
+                    if (uk) "Очікує відправки: $pendingDisplay"
+                    else "Ожидает отправки: $pendingDisplay"
+                  },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
+
+          SyncQueueRow(if (uk) "Записів у БД без синхр." else "Записей в БД без синхр.", summary.total, highlight = summary.total > 0)
+          SyncQueueRow(if (uk) "Журнал оффлайн-операцій" else "Журнал оффлайн-операций", offlineQueueCount, highlight = offlineQueueCount > 0)
+          if (summary.downtimes > 0) SyncQueueRow(if (uk) "Простої" else "Простои", summary.downtimes)
+          if (summary.defects > 0) SyncQueueRow(if (uk) "Брак" else "Брак", summary.defects)
+          if (summary.sosAlerts > 0) SyncQueueRow("SOS", summary.sosAlerts)
+          if (summary.timesheets > 0) SyncQueueRow(if (uk) "Табель" else "Табель", summary.timesheets)
+          if (summary.productionOrders > 0) SyncQueueRow(if (uk) "Замовлення" else "Заказы", summary.productionOrders)
+          if (summary.shiftHandovers > 0) SyncQueueRow(if (uk) "Здачі змін" else "Сдачи смен", summary.shiftHandovers)
+          if (summary.inventoryItems > 0) SyncQueueRow(if (uk) "Склад (позиції)" else "Склад (позиции)", summary.inventoryItems)
+          if (summary.inventoryMovements > 0) SyncQueueRow(if (uk) "Склад (рух)" else "Склад (движения)", summary.inventoryMovements)
+          if (summary.shiftChecklists > 0) SyncQueueRow(if (uk) "Чек-листи" else "Чек-листы", summary.shiftChecklists)
+          if (summary.maintenanceTasks > 0) SyncQueueRow(if (uk) "Регламенти ТО" else "Регламенты ТО", summary.maintenanceTasks)
+          if (summary.techCards > 0) SyncQueueRow(if (uk) "Техкарти" else "Техкарты", summary.techCards)
+          if (summary.auditLogs > 0) SyncQueueRow(if (uk) "Аудит" else "Аудит", summary.auditLogs)
+
+          Column(
+            modifier = Modifier.fillMaxWidth().testTag("sync_queue_itemized_log"),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
             Text(
-              text = if (uk) "Адресу сервера не задано («Налаштування → Сервер»)." else "Адрес сервера не задан («Настройки → Сервер»).",
-              style = MaterialTheme.typography.labelSmall,
+              text =
+                if (uk) "Деталізований журнал черги (${offlineQueueItems.size}):"
+                else "Детализированный журнал очереди (${offlineQueueItems.size}):",
+              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (offlineQueueItems.isEmpty()) {
+              Text(
+                text =
+                  if (summary.total > 0) {
+                    if (uk) "Несинхронізовані записи враховані в таблицях БД вище — натисніть «Синхронізувати»."
+                    else "Несинхронизированные записи учтены в таблицах БД выше — нажмите «Синхронизировать»."
+                  } else {
+                    if (uk) "Усі записи локально позначені як синхронізовані."
+                    else "Все записи локально отмечены как синхронизированные."
+                  },
+                style = MaterialTheme.typography.bodySmall,
+                color = if (summary.total == 0) StatusRunning else StatusPaused,
+              )
+            } else {
+              offlineQueueItems.take(40).forEach { m ->
+                Surface(
+                  shape = RoundedCornerShape(8.dp),
+                  color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                  border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                  modifier = Modifier.fillMaxWidth(),
+                ) {
+                  Column(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                  ) {
+                    Row(
+                      modifier = Modifier.fillMaxWidth(),
+                      horizontalArrangement = Arrangement.SpaceBetween,
+                      verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                      Text(
+                        text = "${localizedMutationEntityLabel(m.entityType, uk)} · v${m.version}",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold),
+                        color = StatusPaused,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                      )
+                      Text(
+                        text = FormatUtils.formatTimeShort(m.updatedAt),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      )
+                    }
+                    Row(
+                      modifier = Modifier.fillMaxWidth(),
+                      horizontalArrangement = Arrangement.SpaceBetween,
+                      verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                      Text(
+                        text = "ID: ${m.entityId.take(24)}${if (m.deviceId.isNotBlank()) " · ${m.deviceId.take(10)}" else ""}",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                      )
+                      Text(
+                        text = if (uk) "Очікує" else "Ожидает",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = StatusPaused,
+                      )
+                    }
+                  }
+                }
+              }
+            }
+          }
+          if (!serverConfigured) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+              Icon(Icons.Outlined.WarningAmber, contentDescription = null, tint = StatusPaused, modifier = Modifier.size(16.dp))
+              Text(
+                text = if (uk) "Адресу сервера не задано («Налаштування → Сервер»)." else "Адрес сервера не задан («Настройки → Сервер»).",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
+          if (onPingServer != null && serverConfigured) {
+            OutlinedButton(
+              onClick = onPingServer,
+              modifier = Modifier.fillMaxWidth().height(48.dp).testTag("sync_dialog_ping_btn"),
+            ) {
+              Text(if (uk) "Перевірити зв'язок (ping)" else "Проверить связь (ping)")
+            }
+          }
+        } else {
+          if (conflicts.isEmpty()) {
+            Text(
+              text =
+                if (uk) "Конфліктів синхронізації ще не зафіксовано. Усі злиття простоїв, браку та табеля виконуються автоматично без втрат."
+                else "Конфликтов синхронизации ещё не зафиксировано. Все слияния простоев, брака и табеля выполняются автоматически без потерь.",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          } else {
+            conflicts.take(25).forEach { c ->
+              Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth(),
+              ) {
+                Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                  Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(
+                      text = "${c.entityType.uppercase()} · ${c.resolutionRule}",
+                      style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold),
+                      color = MaterialTheme.colorScheme.primary,
+                    )
+                    Text(
+                      text = FormatUtils.formatTimeShort(c.timestamp),
+                      style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                  }
+                  Text(
+                    text = c.summary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                  )
+                  Text(
+                    text =
+                      "${c.source}${if (c.winnerDeviceId.isNotBlank()) " · winner: ${c.winnerDeviceId}" else ""}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+              }
+            }
+            if (onClearConflicts != null) {
+              TextButton(
+                onClick = onClearConflicts,
+                modifier = Modifier.align(Alignment.End).testTag("sync_clear_conflicts_btn"),
+              ) {
+                Text(if (uk) "Очистити журнал" else "Очистить журнал", color = StatusAlarm)
+              }
+            }
           }
         }
       }
@@ -627,7 +885,6 @@ fun SyncQueueDialog(
       Button(
         onClick = {
           onSyncNow()
-          onDismiss()
         },
         modifier = Modifier.testTag("sync_queue_now_button"),
       ) {
@@ -658,6 +915,21 @@ private fun SyncQueueRow(label: String, count: Int, highlight: Boolean = false) 
     )
   }
 }
+
+private fun localizedMutationEntityLabel(entityType: String, uk: Boolean): String =
+  when (entityType.lowercase()) {
+    "machine" -> if (uk) "Верстат" else "Станок"
+    "downtime" -> if (uk) "Простій" else "Простой"
+    "defect" -> if (uk) "Брак" else "Брак"
+    "sos" -> "SOS"
+    "timesheet" -> if (uk) "Табель" else "Табель"
+    "order" -> if (uk) "Замовлення" else "Заказ"
+    "inventory" -> if (uk) "Склад" else "Склад"
+    "maintenance" -> if (uk) "ТО" else "ТО"
+    "techcard" -> if (uk) "Техкарта" else "Техкарта"
+    "handover" -> if (uk) "Здача зміни" else "Сдача смены"
+    else -> entityType.uppercase()
+  }
 
 @Composable
 fun SetupCardDialog(

@@ -197,8 +197,11 @@ object PlanningAndMaintenanceEngine {
       if (machine.currentOrder.isBlank() && machine.targetQty <= 0) null
       else (machine.targetQty - machine.completedQty).coerceAtLeast(0)
     val barPartsLeft: Int? =
-      if (machine.barStockEnabled && machine.barLengthMm > 0.0) machine.barPartsRemaining.coerceAtLeast(0)
-      else null
+      if (machine.barStockEnabled && machine.barLengthMm > 0.0) {
+        if (nowMillis != null) machine.liveBarPartsRemaining(nowMillis) else machine.barPartsRemaining.coerceAtLeast(0)
+      } else {
+        null
+      }
 
     val reason: NextStopReason
     val remainingParts: Int
@@ -208,7 +211,8 @@ object PlanningAndMaintenanceEngine {
         if (barPartsLeft < seriesPartsLeft) {
           reason = NextStopReason.BAR_EMPTY
           remainingParts = barPartsLeft
-          baseProgress = (1f - machine.barFillFraction).coerceIn(0f, 1f)
+          baseProgress =
+            (1f - (if (nowMillis != null) machine.liveBarFillFraction(nowMillis) else machine.barFillFraction)).coerceIn(0f, 1f)
         } else {
           reason = NextStopReason.SERIES_END
           remainingParts = seriesPartsLeft
@@ -218,7 +222,8 @@ object PlanningAndMaintenanceEngine {
       barPartsLeft != null -> {
         reason = NextStopReason.BAR_EMPTY
         remainingParts = barPartsLeft
-        baseProgress = (1f - machine.barFillFraction).coerceIn(0f, 1f)
+        baseProgress =
+          (1f - (if (nowMillis != null) machine.liveBarFillFraction(nowMillis) else machine.barFillFraction)).coerceIn(0f, 1f)
       }
       seriesPartsLeft != null -> {
         reason = NextStopReason.SERIES_END
@@ -245,13 +250,21 @@ object PlanningAndMaintenanceEngine {
       } else {
         0L
       }
-    val remainingSec = (baseRemainingSec - liveElapsedSec).coerceAtLeast(0L)
-    val progress =
-      if (reason == NextStopReason.NONE || baseRemainingSec <= 0L) {
-        baseProgress
+    val remainingSec =
+      if (nowMillis != null && reason == NextStopReason.BAR_EMPTY) {
+        machine.liveBarRemainingSec(nowMillis)
       } else {
-        val elapsedFraction = (liveElapsedSec.toFloat() / baseRemainingSec.toFloat()).coerceIn(0f, 1f)
-        (baseProgress + (1f - baseProgress) * elapsedFraction).coerceIn(0f, 1f)
+        (baseRemainingSec - liveElapsedSec).coerceAtLeast(0L)
+      }
+    val progress =
+      when {
+        reason == NextStopReason.NONE -> baseProgress
+        nowMillis != null && reason == NextStopReason.BAR_EMPTY -> baseProgress
+        baseRemainingSec <= 0L -> baseProgress
+        else -> {
+          val elapsedFraction = (liveElapsedSec.toFloat() / baseRemainingSec.toFloat()).coerceIn(0f, 1f)
+          (baseProgress + (1f - baseProgress) * elapsedFraction).coerceIn(0f, 1f)
+        }
       }
     val isCritical =
       reason != NextStopReason.NONE && (remainingSec <= 3 * 60L || remainingParts <= 2)

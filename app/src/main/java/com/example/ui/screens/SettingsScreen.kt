@@ -100,6 +100,7 @@ import com.example.domain.ShiftBrigade
 import com.example.security.PinSecurity
 import com.example.service.CncNotificationHelper
 import com.example.sync.LocalServerStatus
+import com.example.ui.components.EmployeeEditDialog
 import com.example.ui.components.IndustrialCard
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusPill
@@ -136,7 +137,7 @@ fun SettingsScreen(
   onImportRegistrationJson: (String) -> Unit,
   onApproveRegistration: (RegistrationRequestEntity, String, Double, String) -> Unit,
   onRejectRegistration: (RegistrationRequestEntity) -> Unit,
-  onSaveEmployee: (EmployeeEntity?, String, UserRole, Double, String, String, String, String) -> Unit,
+  onSaveEmployee: (EmployeeEntity?, String, UserRole, Double, String, String, String, String, Boolean) -> Unit,
   onDeleteEmployee: (EmployeeEntity) -> Unit,
   onUpdateRolePermission: (RolePermission) -> Unit,
   onBuildBackupJson: suspend () -> String,
@@ -150,6 +151,7 @@ fun SettingsScreen(
   onRegenerateLocalServerKey: () -> Unit = {},
   onSendLocalServerQrTelegram: () -> Unit = {},
   onSetupTelegramMenu: () -> Unit = {},
+  onSendDailyDigestTelegram: () -> Unit = {},
   onLogout: () -> Unit,
 ) {
   val s = LocalStrings.current
@@ -814,6 +816,61 @@ fun SettingsScreen(
               modifier = Modifier.testTag("tg_polling_switch"),
             )
           }
+          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = if (uk) "Щоденне зведення змін в кінці дня" else "Ежедневная сводка смен в конце дня",
+                style = MaterialTheme.typography.bodySmall,
+              )
+              if (config.tgDailyDigestEnabled) {
+                Text(
+                  text =
+                    if (uk) "Відправка о ${"%02d:00".format(config.tgDailyDigestHour)}"
+                    else "Отправка в ${"%02d:00".format(config.tgDailyDigestHour)}",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.primary,
+                )
+              }
+            }
+            Switch(
+              checked = config.tgDailyDigestEnabled,
+              onCheckedChange = { onSaveConfig(config.copy(tgDailyDigestEnabled = it)) },
+              modifier = Modifier.testTag("tg_daily_digest_switch"),
+            )
+          }
+          if (config.tgDailyDigestEnabled) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                text = if (uk) "Година автозведення" else "Час автосводки",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+              Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(
+                  onClick = {
+                    val h = (config.tgDailyDigestHour + 23) % 24
+                    onSaveConfig(config.copy(tgDailyDigestHour = h))
+                  },
+                  modifier = Modifier.testTag("tg_digest_hour_dec"),
+                ) { Text("−") }
+                Text(
+                  text = "%02d:00".format(config.tgDailyDigestHour),
+                  style = MaterialTheme.typography.labelLarge.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold),
+                )
+                TextButton(
+                  onClick = {
+                    val h = (config.tgDailyDigestHour + 1) % 24
+                    onSaveConfig(config.copy(tgDailyDigestHour = h))
+                  },
+                  modifier = Modifier.testTag("tg_digest_hour_inc"),
+                ) { Text("+") }
+              }
+            }
+          }
           Spacer(Modifier.height(8.dp))
           Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
@@ -834,6 +891,18 @@ fun SettingsScreen(
               Spacer(Modifier.width(4.dp))
               Text(s.tgSummaryBtn)
             }
+          }
+          Spacer(Modifier.height(8.dp))
+          OutlinedButton(
+            onClick = {
+              onSaveConfig(config.copy(telegramBotToken = tgToken, telegramChatId = tgChatId, telegramAdminId = tgAdminId))
+              onSendDailyDigestTelegram()
+            },
+            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("tg_send_digest_btn"),
+          ) {
+            Icon(Icons.Outlined.Send, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(if (uk) "Надіслати зведення змін зараз" else "Отправить сводку смен сейчас")
           }
           Spacer(Modifier.height(8.dp))
           OutlinedButton(
@@ -1202,13 +1271,14 @@ fun SettingsScreen(
 
   editEmployeeTarget?.let { (emp, _) ->
     BackHandler { editEmployeeTarget = null }
-    EditEmployeeDialog(
+    EmployeeEditDialog(
       existing = emp,
       machines = machines,
+      allowActiveToggle = emp?.id != currentUser.id,
       onDismiss = { editEmployeeTarget = null },
-      onSave = { name, role, rate, tgId, machineIds, pin, shiftType ->
+      onSave = { name, role, rate, tgId, machineIds, pin, shiftType, isActive ->
         editEmployeeTarget = null
-        onSaveEmployee(emp, name, role, rate, tgId, machineIds, pin, shiftType)
+        onSaveEmployee(emp, name, role, rate, tgId, machineIds, pin, shiftType, isActive)
       },
     )
   }
@@ -1311,79 +1381,6 @@ private fun PermRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit
     Text(label, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
     Switch(checked = checked, onCheckedChange = onChange)
   }
-}
-
-@Composable
-private fun EditEmployeeDialog(
-  existing: EmployeeEntity?,
-  machines: List<MachineEntity>,
-  onDismiss: () -> Unit,
-  onSave: (String, UserRole, Double, String, String, String, String) -> Unit,
-) {
-  val s = LocalStrings.current
-  val uk = s.lang == AppLanguage.UK
-  var name by remember { mutableStateOf(existing?.fullName.orEmpty()) }
-  var role by remember { mutableStateOf(existing?.roleEnum ?: UserRole.OPERATOR) }
-  var rate by remember { mutableStateOf(existing?.hourlyRate?.toInt()?.toString() ?: "650") }
-  var tgId by remember { mutableStateOf(existing?.telegramId.orEmpty()) }
-  var newPin by remember { mutableStateOf("") }
-  var selectedMachines by remember { mutableStateOf(existing?.assignedMachineSet ?: emptySet()) }
-  var selectedBrigade by remember { mutableStateOf(ShiftBrigade.fromCode(existing?.shiftType)) }
-
-  AlertDialog(
-    onDismissRequest = onDismiss,
-    title = { Text(if (existing == null) (if (uk) "Новий співробітник" else "Новый сотрудник") else s.edit) },
-    text = {
-      Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text(s.fullNameLabel) }, singleLine = true, modifier = Modifier.fillMaxWidth())
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-          items(UserRole.entries) { r ->
-            FilterChip(selected = role == r, onClick = { role = r }, label = { Text(r.localizedLabel(s.lang)) })
-          }
-        }
-        Text(if (uk) "Бригада / графік зміни:" else "Бригада / график смены:", style = MaterialTheme.typography.labelMedium)
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-          items(ShiftBrigade.entries) { b ->
-            FilterChip(
-              selected = selectedBrigade == b,
-              onClick = { selectedBrigade = b },
-              label = { Text(b.chipLabel(s.lang)) },
-            )
-          }
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-          OutlinedTextField(value = rate, onValueChange = { rate = it.filter { c -> c.isDigit() } }, label = { Text(s.ratePerHourLabel) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.weight(1f))
-          OutlinedTextField(value = tgId, onValueChange = { tgId = it.filter { c -> c.isDigit() || c == '-' } }, label = { Text("Telegram ID") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.weight(1f))
-        }
-        OutlinedTextField(
-          value = newPin,
-          onValueChange = { newPin = it.filter { c -> c.isDigit() }.take(8) },
-          label = { Text(if (existing == null) s.newPinLabel else (if (uk) "Новий PIN (порожнє = без змін)" else "Новый PIN (пусто = без изменений)")) },
-          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-          singleLine = true,
-          modifier = Modifier.fillMaxWidth(),
-        )
-        Text(if (uk) "Закріплені верстати:" else "Закреплённые станки:", style = MaterialTheme.typography.labelMedium)
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-          items(machines, key = { it.id }) { m ->
-            val checked = selectedMachines.contains(m.id)
-            FilterChip(
-              selected = checked,
-              onClick = { selectedMachines = if (checked) selectedMachines - m.id else selectedMachines + m.id },
-              label = { Text(m.code) },
-            )
-          }
-        }
-      }
-    },
-    confirmButton = {
-      Button(
-        onClick = { onSave(name, role, rate.toDoubleOrNull() ?: 600.0, tgId, selectedMachines.joinToString(","), newPin, selectedBrigade.code) },
-        enabled = name.isNotBlank() && (existing != null || (newPin.length >= 4 && newPin != "0000")),
-      ) { Text(s.save) }
-    },
-    dismissButton = { TextButton(onClick = onDismiss) { Text(s.cancel) } },
-  )
 }
 
 @Composable

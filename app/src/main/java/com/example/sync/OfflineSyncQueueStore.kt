@@ -31,6 +31,9 @@ class OfflineSyncQueueStore(context: Context) {
   private val _pendingCount = MutableStateFlow(loadInternal().size)
   val pendingCount: StateFlow<Int> = _pendingCount.asStateFlow()
 
+  private val _items = MutableStateFlow(loadInternal())
+  val items: StateFlow<List<OfflineMutation>> = _items.asStateFlow()
+
   fun enqueue(
     entityType: String,
     entityId: String,
@@ -60,6 +63,7 @@ class OfflineSyncQueueStore(context: Context) {
           .sortedByDescending { it.updatedAt }
           .take(MAX_QUEUE_ITEMS)
       saveInternal(bounded)
+      _items.value = bounded
       _pendingCount.value = bounded.size
     }
   }
@@ -73,6 +77,7 @@ class OfflineSyncQueueStore(context: Context) {
     synchronized(lock) {
       val remaining = loadInternal().filter { it.updatedAt > syncStartedAtMillis }
       saveInternal(remaining)
+      _items.value = remaining
       _pendingCount.value = remaining.size
     }
   }
@@ -82,6 +87,7 @@ class OfflineSyncQueueStore(context: Context) {
     synchronized(lock) {
       val remaining = loadInternal().filterNot { ids.contains(it.id) || ids.contains(it.entityId) }
       saveInternal(remaining)
+      _items.value = remaining
       _pendingCount.value = remaining.size
     }
   }
@@ -89,6 +95,7 @@ class OfflineSyncQueueStore(context: Context) {
   fun clear() {
     synchronized(lock) {
       prefs.edit().remove(KEY_OUTBOX).apply()
+      _items.value = emptyList()
       _pendingCount.value = 0
     }
   }
